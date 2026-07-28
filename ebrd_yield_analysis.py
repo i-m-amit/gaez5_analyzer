@@ -36,8 +36,8 @@ ACTUAL_VALUE_COLUMNS = [
 POTENTIAL_VALUE_COLUMNS = [
     "Potential_Production_rainfed (t)",
     "Potential_Production_irrigated (t)",
-    "Potential_Production_rainfed_VS_S_MS (t)",
-    "Potential_Production_irrigated_VS_S_MS (t)",
+    f"Potential_Production_rainfed_{config.SUITABILITY_DATASET} (t)",
+    f"Potential_Production_irrigated_{config.SUITABILITY_DATASET} (t)",
 ]
 
 
@@ -51,10 +51,32 @@ class WaterMode:
     is_irrigated: bool
 
 
+@dataclass(frozen=True)
+class ZoneConfig:
+    """Generic zonal boundary configuration.
+
+    mode:
+        - "admin": existing country/admin boundary processing
+        - "watershed": watershed polygons, e.g. HydroBASINS level 10
+    """
+    mode: str
+    path: Path
+    country_field: Optional[str]
+    name_field: Optional[str]
+    code_field: Optional[str]
+    level: int
+
 WATER_MODES = [
     WaterMode("rf", "rainfed", False),
     WaterMode("irr", "irrigated", True),
 ]
+
+POTENTIAL_MANAGEMENT_GROUPS = {
+    "irr": {"HILM", "LILM"},
+    "rf": {"HRLM", "LRLM"},
+}
+
+
 country_boundaries: dict[str, gpd.GeoDataFrame] = {}
 
 # =============================================================================
@@ -124,51 +146,181 @@ def resolve_boundary_config(
         code_field=preset.code_field,
     )
 
+def resolve_zone_config(
+    args: argparse.Namespace,
+    paths: config.Paths,
+) -> ZoneConfig:
+    """Resolve whether to use administrative or watershed boundaries."""
+    if args.zone_mode == "watershed":
+        if args.watershed_path is None:
+            raise ValueError("--zone-mode watershed requires --watershed-path")
 
-def _preindex_boundaries(
-    boundaries: gpd.GeoDataFrame, country_field: str
+        return ZoneConfig(
+            mode="watershed",
+            path=paths.resolve_boundary_path(args.watershed_path),
+            country_field=args.watershed_country_field,
+            name_field=args.watershed_name_field,
+            code_field=args.watershed_id_field,
+            level=args.watershed_level,
+        )
+
+    boundary_cfg = resolve_boundary_config(args, paths)
+
+    return ZoneConfig(
+        mode="admin",
+        path=boundary_cfg.path,
+        country_field=boundary_cfg.country_field,
+        name_field=boundary_cfg.name_field,
+        code_field=boundary_cfg.code_field,
+        level=boundary_cfg.admin_level,
+    )
+
+def _prepare_zone_boundaries(
+    boundaries: gpd.GeoDataFrame,
+    zone_cfg: ZoneConfig,
 ) -> dict[str, gpd.GeoDataFrame]:
-    """Group boundary vectors by country once to prevent repetitive slicing inside processing loops."""
-    return {
-        str(country): cast(gpd.GeoDataFrame, group)
-        for country, group in boundaries.groupby(country_field, observed=True)
-    }
+    """Prepare boundary vectors for zonal processing.
 
+    For admin mode:
+        Returns {country: GeoDataFrame}
 
+    For watershed mode:
+        If a country field is supplied, returns {country: watershed GeoDataFrame}
+        Otherwise returns {"__ALL_WATERSHEDS__": full watershed GeoDataFrame}
+    """
+    if zone_cfg.country_field:
+        return {
+            str(country): cast(gpd.GeoDataFrame, group)
+            for country, group in boundaries.groupby(zone_cfg.country_field, observed=True)
+        }
+
+    if zone_cfg.mode == "watershed":
+        return {"__ALL_WATERSHEDS__": boundaries}
+
+    raise ValueError(
+        "Administrative boundary processing requires a valid country field."
+    )
+
+def iter_processing_zones(
+    zone_cfg: ZoneConfig,
+    list_countries: dict[str, list[str]],
+    country_boundaries: dict[str, gpd.GeoDataFrame],
+    crop_type: str,
+):
+    """Yield processing zones for a crop.
+
+    Admin mode:
+        Yields one vector per selected country where the crop is requested.
+
+    Watershed mode:
+        - If watershed layer has a country field, yields watersheds per selected country.
+        - If no country field exists, yields the full watershed layer once.
+    """
+    if zone_cfg.mode == "admin":
+        for country, crops in list_countries.items():
+            if crop_type not in crops or country not in country_boundaries:
+                continue
+            yield country, country_boundaries[country]
+        return
+
+    # watershed mode
+    if zone_cfg.country_field:
+        for country, crops in list_countries.items():
+            if crop_type not in crops or country not in country_boundaries:
+                continue
+            yield country, country_boundaries[country]
+    else:
+        # One global watershed layer. Crop filtering is based on unique crops.
+        yield "watersheds", country_boundaries["__ALL_WATERSHEDS__"]
 # =============================================================================
 # Computation Pipelines
 # =============================================================================
+def parse_res06_filename(path: Path) -> tuple[str, str, str]:
+    """Parse RES06 actual harvested area / production filename.
+
+    Example
+    -------
+    GAEZ-V5.RES06-HAR.BRL.WSI.tif
+
+    Returns
+    -------
+    dataset:
+        RES06-HAR or RES06-PRD
+    crop:
+        lower-case crop code, e.g. brl
+    water:
+        WSI or WSR
+    """
+    parts = path.stem.split(".")
+
+    if len(parts) < 4:
+        raise ValueError(f"Unexpected RES06 filename format: {path.name}")
+
+    dataset = parts[1].upper()
+    crop = parts[2].lower()
+    water = parts[3].upper()
+
+    return dataset, crop, water
 
 def compute_actual_values(
     paths: config.Paths,
     list_countries: dict[str, list[str]],
     country_boundaries: dict[str, gpd.GeoDataFrame],
-    boundary_cfg: config.BoundaryConfig,
+    zone_cfg: ZoneConfig,
+    unique_crop_types: set[str],
 ) -> tuple[dict[str, Any], dict[tuple[str, str], np.ndarray]]:
-    """Zonal sums of actual production and harvested area by country."""
+    """Zonal sums of actual production and harvested area using RES06 filenames."""
+
     results_act: dict[str, Any] = {}
     har_layers: dict[tuple[str, str], np.ndarray] = {}
 
     for mode in WATER_MODES:
-        folder = paths.actual(mode.is_irrigated)
         logger.info("Computing actual values: %s case", mode.long_key)
 
-        raster_files = sorted(p for p in folder.iterdir() if p.is_file())
+        folders = [
+            paths.harvested_folder(mode.is_irrigated),
+            paths.production_folder(mode.is_irrigated),
+        ]
+
+        raster_files: list[Path] = []
+        for folder in folders:
+            if not folder.exists():
+                raise FileNotFoundError(f"Actual raster folder not found: {folder}")
+
+            raster_files.extend(
+                sorted(p for p in folder.rglob("*.tif") if p.is_file())
+            )
+
         if not raster_files:
-            raise FileNotFoundError(f"No raster files found in {folder}")
+            raise FileNotFoundError(
+                f"No actual raster files found for {mode.long_key}"
+            )
 
         dicts_har_prd: dict[str, dict[str, Any]] = {}
 
         for filepath in raster_files:
             file_name = filepath.name
-            crop_type = file_name.split("_")[0]
-            is_harvested_area = "har" in file_name
+            dataset, crop_type, water_code = parse_res06_filename(filepath)
+
+            if crop_type not in unique_crop_types:
+                continue
+
+            expected_water = "WSI" if mode.is_irrigated else "WSR"
+            if water_code != expected_water:
+                continue
+
+            is_harvested_area = dataset == "RES06-HAR"
+            is_production = dataset == "RES06-PRD"
+
+            if not is_harvested_area and not is_production:
+                continue
 
             value_name = (
                 f"Actual_Area_Harvested_2020_{mode.long_key} (ha)"
                 if is_harvested_area
                 else f"Actual_Production_2020_{mode.long_key} (t)"
             )
+
             logger.debug("  %s (%s)", file_name, mode.long_key)
 
             with rasterio.open(filepath) as src:
@@ -181,25 +333,28 @@ def compute_actual_values(
                 har_layers[(mode.key, crop_type)] = output_raster
 
             dicts_countries: dict[str, dict[str, Any]] = {}
-            for country, crops in list_countries.items():
-                if crop_type not in crops or country not in country_boundaries:
-                    continue
 
-                vector = country_boundaries[country]
+            for zone_name, vector in iter_processing_zones(
+                zone_cfg,
+                list_countries,
+                country_boundaries,
+                crop_type,
+            ):
                 stats = compute_zonal_sum(
                     vector,
                     output_raster,
                     transform,
                     nodata=0,
-                    name_field=boundary_cfg.name_field,
-                    code_field=boundary_cfg.code_field,
+                    name_field=zone_cfg.name_field,
+                    code_field=zone_cfg.code_field,
                 )
-                dicts_countries[country] = {
+
+                dicts_countries[zone_name] = {
                     value_name: stats_to_value(
                         stats,
-                        boundary_cfg.admin_level,
-                        boundary_cfg.name_field,
-                        boundary_cfg.code_field,
+                        zone_cfg.level,
+                        zone_cfg.name_field,
+                        zone_cfg.code_field,
                     )
                 }
 
@@ -209,121 +364,240 @@ def compute_actual_values(
 
     return results_act, har_layers
 
+def parse_res05_filename(path: Path) -> tuple[str, str, str]:
+    """Parse RES05 YXX/SX* filename.
 
+    Example
+    -------
+    GAEZ-V5.RES05-YXX.HP0120.AGERA5.HIST.BRL.HILM.tif
+
+    Returns
+    -------
+    dataset:
+        RES05-YXX or RES05-SX*
+    crop:
+        lower-case crop code, e.g. brl
+    management:
+        upper-case management code, e.g. HILM
+    """
+    parts = path.stem.split(".")
+
+    if len(parts) < 7:
+        raise ValueError(f"Unexpected RES05 filename format: {path.name}")
+
+    dataset = parts[1].upper()
+    crop = parts[-2].lower()
+    management = parts[-1].upper()
+
+    return dataset, crop, management
+def build_res05_lookup(root: Path, expected_dataset: str) -> dict[tuple[str, str], Path]:
+    """Build RES05 raster lookup keyed by (crop, management)."""
+
+    lookup: dict[tuple[str, str], Path] = {}
+
+    if not root.exists():
+        raise FileNotFoundError(f"RES05 folder not found: {root}")
+
+    for fp in sorted(root.rglob("*.tif")):
+        dataset, crop, management = parse_res05_filename(fp)
+        if dataset != expected_dataset:
+            continue
+
+        key = (crop, management)
+
+        if key in lookup:
+            raise ValueError(
+                f"Dup*icate RES05 raster for crop={crop}* management={management}: "f"{lookup[key]} and {fp}"           )
+
+        lookup[key]= fp
+
+    return lookup
 def compute_potential_values(
     paths: config.Paths,
     unique_crop_types: list[str],
     list_countries: dict[str, list[str]],
     country_boundaries: dict[str, gpd.GeoDataFrame],
-    boundary_cfg: config.BoundaryConfig,
+    zone_cfg: ZoneConfig,
     har_layers: dict[tuple[str, str], np.ndarray],
     conversion_factors: dict[str, float],
 ) -> dict[str, Any]:
-    """Zonal sums of potential production with and without suitability adjustments."""
+    """Zonal sums of potential production using RES05 YXX/SX* filenames.
+
+    RES05 potential yield and suitability files are organised by management
+    class rather than rainfed/irrigated folders.
+
+    Management mapping:
+        HILM, LILM -> irrigated
+        HRLM, LRLM -> rainfed
+    """
+
     with rasterio.open(paths.area_pixel) as src:
-        area_pixel_ha = src.read(1) * 100.0  # km^2 -> ha
+        area_pixel_ha = src.read(1) * 100.0  # km2 -> ha
+
+    # Build filename-based lookups once
+    yxx_lookup = build_res05_lookup(paths.yxx_root, "RES05-YXX")
+    suitability_lookup = build_res05_lookup(paths.suitability_root, f"RES05-{config.SUITABILITY_DATASET}")
 
     results_pot: dict[str, Any] = {}
 
     for mode in WATER_MODES:
-        folder = paths.potential(mode.is_irrigated)
-        sx2_folder = paths.sx2(mode.is_irrigated)
-
         logger.info("Computing potential values: %s case", mode.long_key)
-        all_files = sorted(p for p in folder.iterdir() if p.is_file())
-        all_sx2_files = sorted(p for p in sx2_folder.iterdir() if p.is_file())
 
-        if not all_files:
-            raise FileNotFoundError(f"No raster files found in {folder}")
+        valid_managements = POTENTIAL_MANAGEMENT_GROUPS[mode.key]
 
         dicts_pot: dict[str, dict[str, Any]] = {}
 
         for crop_type in unique_crop_types:
-            # Use strict matching instead of simple 'in' search to avoid cross-crop collision
-            crop_files = [f for f in all_files if f.name.startswith(f"{crop_type}_") or crop_type in f.name]
-            sx2_files = [f for f in all_sx2_files if f.name.startswith(f"{crop_type}_") or crop_type in f.name]
+            crop_type = crop_type.lower()
 
-            if not crop_files:
+            # Select management-specific YXX/SX* pairs for this crop and water mode
+            raster_pairs: list[tuple[str, Path, Path]] = []
+
+            for management in sorted(valid_managements):
+                yxx_path = yxx_lookup.get((crop_type, management))
+                suitability_path = suitability_lookup.get((crop_type, management))
+
+                if yxx_path is None:
+                    logger.debug(
+                        "Missing YXX raster for crop=%s management=%s",
+                        crop_type,
+                        management,
+                    )
+                    continue
+
+                if suitability_path is None:
+                    logger.debug(
+                        "Missing SX* raster for crop=%s management=%s",
+                        crop_type,
+                        management,
+                    )
+                    continue
+
+                raster_pairs.append((management, yxx_path, suitability_path))
+
+            if not raster_pairs:
+                logger.warning(
+                    "No RES05 YXX/SX* raster pairs found for crop=%s, mode=%s",
+                    crop_type,
+                    mode.long_key,
+                )
                 continue
 
             logger.debug(
-                "  %s: crop rasters=%s sx2 rasters=%s",
+                "  %s %s management rasters: %s",
                 crop_type,
-                [f.name for f in crop_files],
-                [f.name for f in sx2_files],
+                mode.long_key,
+                [(m, y.name, s.name) for m, y, s in raster_pairs],
             )
 
-            rasters_crop, rasters_sx2 = [], []
+            rasters_crop: list[np.ndarray] = []
+            rasters_suitability: list[np.ndarray] = []
             transform = None
 
-            for filepath in crop_files:
-                with rasterio.open(filepath) as src:
+            # Important: read YXX and SX* in the same management order
+            for management, yxx_path, suitability_path in raster_pairs:
+                with rasterio.open(yxx_path) as src:
                     rasters_crop.append(src.read(1))
                     transform = src.transform
-            assert transform is not None
-            for filepath in sx2_files:
-                with rasterio.open(filepath) as src:
-                    rasters_sx2.append(src.read(1))
 
-            # Reduce crop rasters by cell-wise maximum
+                with rasterio.open(suitability_path) as src:
+                    rasters_suitability.append(src.read(1))
+
+            assert transform is not None
+
+            # Stack potential yield rasters by management class
             stacked_crop = np.stack(rasters_crop, axis=0)
+
+            # Select the highest potential yield cell-by-cell
             yield_data = np.max(stacked_crop, axis=0)
             max_indices = np.argmax(stacked_crop, axis=0)
 
-            # Extract corresponding suitability index
-            stacked_sx2 = np.stack(rasters_sx2, axis=0)
-            sx2_data = np.take_along_axis(
-                stacked_sx2, max_indices[None, :, :], axis=0
+            # Stack SX* rasters in the same order
+            stacked_suitability = np.stack(rasters_suitability, axis=0)
+
+            # Select the SX* value corresponding to the management class
+            # that produced the maximum potential yield
+            suitability_data = np.take_along_axis(
+                stacked_suitability,
+                max_indices[None, :, :],
+                axis=0,
             ).squeeze(0)
 
             scale_factor = 0.001 / conversion_factors[crop_type]
-            output_raster = scale_raster(yield_data, scale_factor)  # t/ha
-            output_raster_sx2 = scale_raster_with_suitability(
-                yield_data, scale_factor, sx2_data
+
+            # Potential yield, t/ha
+            output_raster = scale_raster(
+                yield_data,
+                scale_factor,
             )
 
-            # Mask potential yields by actual harvested area layer
+            # Suitability-adjusted potential yield
+            output_raster_suitability = scale_raster_with_suitability(
+                yield_data,
+                scale_factor,
+                suitability_data,
+            )
+
+            # Mask standard potential yields by actual harvested area
             har_mask = har_layers[(mode.key, crop_type)]
+            #alternative to avoid key error
+            #har_mask = har_layers.get((mode.key, crop_type))
+            if har_mask is None:
+                logger.warning(
+                    "No actual harvested area raster found for crop=%r (%s) -- "
+                    "skipping potential production for this crop/water "
+                    "combination (potential production can't be masked by "
+                    "actual harvested area without it).",
+                    crop_type,
+                    mode.long_key,
+                )
+                continue
             output_raster = np.where(har_mask == 0, 0, output_raster)
 
+            # Production based on actual harvested area
             pot_prod = output_raster * har_mask
-            pot_prod_sx2 = output_raster_sx2 * area_pixel_ha
+
+            # Suitability-adjusted production based on suitable pixel area
+            pot_prod_suitability = output_raster_suitability * area_pixel_ha
 
             dicts_countries: dict[str, dict[str, Any]] = {}
-            for country, crops in list_countries.items():
-                if crop_type not in crops or country not in country_boundaries:
-                    continue
 
-                vector = country_boundaries[country]
+            for zone_name, vector in iter_processing_zones(
+                zone_cfg,
+                list_countries,
+                country_boundaries,
+                crop_type,
+            ):
                 stats_prod = compute_zonal_sum(
                     vector,
                     pot_prod,
                     transform,
                     nodata=0,
-                    name_field=boundary_cfg.name_field,
-                    code_field=boundary_cfg.code_field,
-                )
-                stats_prod_sx2 = compute_zonal_sum(
-                    vector,
-                    pot_prod_sx2,
-                    transform,
-                    nodata=0,
-                    name_field=boundary_cfg.name_field,
-                    code_field=boundary_cfg.code_field,
+                    name_field=zone_cfg.name_field,
+                    code_field=zone_cfg.code_field,
                 )
 
-                dicts_countries[country] = {
+                stats_prod_suitability = compute_zonal_sum(
+                    vector,
+                    pot_prod_suitability,
+                    transform,
+                    nodata=0,
+                    name_field=zone_cfg.name_field,
+                    code_field=zone_cfg.code_field,
+                )
+
+                dicts_countries[zone_name] = {
                     f"Potential_Production_{mode.long_key} (t)": stats_to_value(
                         stats_prod,
-                        boundary_cfg.admin_level,
-                        boundary_cfg.name_field,
-                        boundary_cfg.code_field,
+                        zone_cfg.level,
+                        zone_cfg.name_field,
+                        zone_cfg.code_field,
                     ),
-                    f"Potential_Production_{mode.long_key}_VS_S_MS (t)": stats_to_value(
-                        stats_prod_sx2,
-                        boundary_cfg.admin_level,
-                        boundary_cfg.name_field,
-                        boundary_cfg.code_field,
+                    f"Potential_Production_{mode.long_key}_{config.SUITABILITY_DATASET} (t)": stats_to_value(
+                        stats_prod_suitability,
+                        zone_cfg.level,
+                        zone_cfg.name_field,
+                        zone_cfg.code_field,
                     ),
                 }
 
@@ -339,27 +613,94 @@ def compute_potential_values(
 # =============================================================================
 
 def build_actual_table(df_pivot: pd.DataFrame) -> pd.DataFrame:
-    """Reshape actual values pivot table into a unified country/crop DataFrame."""
+    """Reshape actual RES06 values into a unified zone/crop DataFrame.
+
+    Supports GAEZ V5 RES06 filenames such as:
+
+        GAEZ-V5.RES06-HAR.BRL.WSI.tif
+        GAEZ-V5.RES06-PRD.BRL.WSR.tif
+
+    where:
+        RES06-HAR = actual harvested area
+        RES06-PRD = actual production
+        WSI       = irrigated
+        WSR       = rainfed
+    """
+
     irr, rf = split_by_water(df_pivot)
 
-    def _extract_metric(df: pd.DataFrame, file_pattern: str, col_name: str) -> pd.DataFrame:
-        mask = df.index.get_level_values("file").str.contains(file_pattern)
-        return rename_crop_index(df.loc[mask, [col_name]])
+    def _extract_metric(
+        df: pd.DataFrame,
+        dataset_pattern: str,
+        col_name: str,
+    ) -> pd.DataFrame:
+        """Extract one metric from the pivot table using RES06 dataset code."""
+        file_index = df.index.get_level_values("file")
 
-    rf_har = _extract_metric(rf, "har", "Actual_Area_Harvested_2020_rainfed (ha)")
-    irr_har = _extract_metric(irr, "har", "Actual_Area_Harvested_2020_irrigated (ha)")
-    rf_prod = _extract_metric(rf, "prd", "Actual_Production_2020_rainfed (t)")
-    irr_prod = _extract_metric(irr, "prd", "Actual_Production_2020_irrigated (t)")
+        mask = file_index.str.contains(
+            dataset_pattern,
+            case=False,
+            regex=False,
+            na=False,
+        )
 
-    merged = pd.concat([rf_har, irr_har, rf_prod, irr_prod], axis=1)
+        subset = df.loc[mask, [col_name]]
+
+        if subset.empty:
+            logger.warning(
+                "No rows found for dataset pattern '%s' and column '%s'",
+                dataset_pattern,
+                col_name,
+            )
+
+        return rename_crop_index(subset)
+
+    rf_har = _extract_metric(
+        rf,
+        "RES06-HAR",
+        "Actual_Area_Harvested_2020_rainfed (ha)",
+    )
+
+    irr_har = _extract_metric(
+        irr,
+        "RES06-HAR",
+        "Actual_Area_Harvested_2020_irrigated (ha)",
+    )
+
+    rf_prod = _extract_metric(
+        rf,
+        "RES06-PRD",
+        "Actual_Production_2020_rainfed (t)",
+    )
+
+    irr_prod = _extract_metric(
+        irr,
+        "RES06-PRD",
+        "Actual_Production_2020_irrigated (t)",
+    )
+
+    merged = pd.concat(
+        [
+            rf_har,
+            irr_har,
+            rf_prod,
+            irr_prod,
+        ],
+        axis=1,
+    )
 
     merged["Actual_Yield_2020_rainfed (t/ha)"] = (
-        merged["Actual_Production_2020_rainfed (t)"] / merged["Actual_Area_Harvested_2020_rainfed (ha)"]
+        merged["Actual_Production_2020_rainfed (t)"]
+        / merged["Actual_Area_Harvested_2020_rainfed (ha)"]
     )
+
     merged["Actual_Yield_2020_irrigated (t/ha)"] = (
-        merged["Actual_Production_2020_irrigated (t)"] / merged["Actual_Area_Harvested_2020_irrigated (ha)"]
+        merged["Actual_Production_2020_irrigated (t)"]
+        / merged["Actual_Area_Harvested_2020_irrigated (ha)"]
     )
+
     return merged
+
 
 
 def build_final_table(
@@ -375,10 +716,15 @@ def build_final_table(
     potential_cols = [
         ("Potential_Production_rainfed (t)", rf),
         ("Potential_Production_irrigated (t)", irr),
-        ("Potential_Production_rainfed_VS_S_MS (t)", rf),
-        ("Potential_Production_irrigated_VS_S_MS (t)", irr),
+        (f"Potential_Production_rainfed_{config.SUITABILITY_DATASET} (t)", rf),
+        (f"Potential_Production_irrigated_{config.SUITABILITY_DATASET} (t)", irr),
     ]
     for col_name, src_df in potential_cols:
+        if not merged.index.equals(src_df.index):
+            raise ValueError(
+                f"Index mismatch when merging {col_name}: "
+                f"{merged.index.names} vs {src_df.index.names}"
+            )
         merged[col_name] = src_df[col_name]
 
     # Calculate standard potential yields
@@ -390,11 +736,11 @@ def build_final_table(
     )
 
     # Calculate suitability-adjusted potential yields
-    merged["Potential_Yield_rainfed_VS_S_MS (t)"] = (
-        merged["Potential_Production_rainfed_VS_S_MS (t)"] / merged["Actual_Area_Harvested_2020_rainfed (ha)"]
+    merged[f"Potential_Yield_rainfed_{config.SUITABILITY_DATASET} (t)"] = (
+        merged[f"Potential_Production_rainfed_{config.SUITABILITY_DATASET} (t)"] / merged["Actual_Area_Harvested_2020_rainfed (ha)"]
     )
-    merged["Potential_Yield_irrigated_VS_S_MS (t)"] = (
-        merged["Potential_Production_irrigated_VS_S_MS (t)"] / merged["Actual_Area_Harvested_2020_irrigated (ha)"]
+    merged[f"Potential_Yield_irrigated_{config.SUITABILITY_DATASET} (t)"] = (
+        merged[f"Potential_Production_irrigated_{config.SUITABILITY_DATASET} (t)"] / merged["Actual_Area_Harvested_2020_irrigated (ha)"]
     )
     return merged
 
@@ -449,6 +795,46 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=None,
         help="Sub-national unit code field",
     )
+    zone_group = parser.add_argument_group("zonal boundary mode")
+    zone_group.add_argument(
+        "--zone-mode",
+        choices=("admin", "watershed"),
+        default="admin",
+        help=(
+            "Zonal boundary mode. Use 'admin' for country/admin boundaries "
+            "and 'watershed' for HydroSHEDS/HydroBASINS-style watershed polygons."
+        ),
+    )
+    zone_group.add_argument(
+        "--watershed-path",
+        type=Path,
+        default=None,
+        help="Path to watershed boundary vector, e.g. HydroBASINS level 10 shapefile/GeoPackage.",
+    )
+    zone_group.add_argument(
+        "--watershed-level",
+        type=int,
+        default=10,
+        help="Watershed level label used in output file naming, e.g. 10 for HydroBASINS level 10.",
+    )
+    zone_group.add_argument(
+        "--watershed-id-field",
+        default="HYBAS_ID",
+        help="Unique watershed identifier field. Default: HYBAS_ID.",
+    )
+    zone_group.add_argument(
+        "--watershed-name-field",
+        default=None,
+        help="Optional watershed name field if available.",
+    )
+    zone_group.add_argument(
+        "--watershed-country-field",
+        default=None,
+        help=(
+            "Optional country field in the watershed layer. "
+            "If provided, watersheds can be filtered by selected countries."
+        ),
+    )
 
     crop_group = parser.add_argument_group("country/crop selection")
     crop_group.add_argument(
@@ -484,8 +870,9 @@ def main(argv: Optional[list[str]] = None) -> None:
     )
 
     paths = config.Paths(args.base_dir)
-    boundary_cfg = resolve_boundary_config(args, paths)
-    logger.info("Boundary layer loaded: %s", boundary_cfg.path)
+    zone_cfg = resolve_zone_config(args, paths)
+    logger.info("Zonal boundary mode: %s", zone_cfg.mode)
+    logger.info("Boundary layer loaded: %s", zone_cfg.path)
 
     list_countries = build_crop_selection(args.countries, args.crops, args.crop_map)
     unique_crop_types = sorted(
@@ -495,15 +882,31 @@ def main(argv: Optional[list[str]] = None) -> None:
     logger.info("Target Crops: %s", unique_crop_types)
 
     # Load boundaries once and group by country for high-performance lookup
-    boundaries_gdf = gpd.read_file(boundary_cfg.path)
-    country_boundaries = _preindex_boundaries(boundaries_gdf, boundary_cfg.country_field)
+    boundaries_gdf = gpd.read_file(zone_cfg.path)
+
+    if zone_cfg.code_field and zone_cfg.code_field not in boundaries_gdf.columns:
+        raise ValueError(
+            f"Watershed/admin code field '{zone_cfg.code_field}' not found in boundary layer"
+        )
+
+    if zone_cfg.name_field and zone_cfg.name_field not in boundaries_gdf.columns:
+        raise ValueError(
+            f"Boundary name field '{zone_cfg.name_field}' not found in boundary layer"
+        )
+
+    if zone_cfg.country_field and zone_cfg.country_field not in boundaries_gdf.columns:
+        raise ValueError(
+            f"Boundary country field '{zone_cfg.country_field}' not found in boundary layer"
+        )
+
+    country_boundaries = _prepare_zone_boundaries(boundaries_gdf, zone_cfg)
 
     # Execute actual values processing
     results_act, har_layers = compute_actual_values(
-        paths, list_countries, country_boundaries, boundary_cfg
+        paths, list_countries, country_boundaries, zone_cfg, set(unique_crop_types)
     )
     df_actual_pivot = results_to_dataframe(
-        results_act, boundary_cfg.admin_level, ACTUAL_VALUE_COLUMNS
+        results_act, zone_cfg.level, ACTUAL_VALUE_COLUMNS
     )
     merged_actual = build_actual_table(df_actual_pivot)
 
@@ -513,17 +916,17 @@ def main(argv: Optional[list[str]] = None) -> None:
         unique_crop_types,
         list_countries,
         country_boundaries,
-        boundary_cfg,
+        zone_cfg,
         har_layers,
         config.CONVERSION_FACTORS,
     )
     df_potential_pivot = results_to_dataframe(
-        results_pot, boundary_cfg.admin_level, POTENTIAL_VALUE_COLUMNS
+        results_pot, zone_cfg.level, POTENTIAL_VALUE_COLUMNS
     )
 
     # Merge final table and write output
     merged_final = build_final_table(merged_actual, df_potential_pivot)
-    output_name = f"Results_EBRD_rev6_level{boundary_cfg.admin_level}.csv"
+    output_name = f"Results_EBRD_rev6_{zone_cfg.mode}_level{zone_cfg.level}.csv"
     merged_final.to_csv(output_name, index=True, encoding="utf-8")
     logger.info("Successfully wrote output to %s", output_name)
 

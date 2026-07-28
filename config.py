@@ -58,6 +58,9 @@ LIST_COUNTRIES: dict[str, list[str]] = {
     "Ukraine": ["whe", "mze", "brl", "srg", "mlt", "soy", "sfl", "rsd"],
 }
 
+SUITABILITY_DATASET : str = "SX2"
+
+
 
 @dataclass(frozen=True)
 class BoundaryConfig:
@@ -97,16 +100,18 @@ class BoundaryConfig:
     code_field: Optional[str] = None
 
     def __post_init__(self):
-        if self.admin_level not in (0, 1, 2):
+        if self.admin_level < 0:
             raise ValueError(
-                f"admin_level must be 0, 1, or 2, got {self.admin_level!r}"
+                f"admin_level must be >= 0, got {self.admin_level!r}"
             )
+
         if self.admin_level > 0 and (
             self.name_field is None or self.code_field is None
         ):
             raise ValueError(
                 "name_field and code_field are required when admin_level > 0"
             )
+
 
 
 # ---------------------------------------------------------------------------
@@ -131,14 +136,14 @@ BOUNDARY_PRESETS: dict[str, BoundaryConfig] = {
         code_field="ADM1CD",
     ),
     "gaul_l1": BoundaryConfig(
-        path=Path("Input_data/Countries/GAUL/g2015_2014_1.shp"),
+        path=Path("Input_data/Countries/GAUL/gaul_2025_l1.shp"),
         admin_level=1,
         country_field="ADM0_NAME",
         name_field="ADM1_NAME",
         code_field="ADM1_CODE",
     ),
     "gaul_l2": BoundaryConfig(
-        path=Path("Input_data/Countries/GAUL/g2015_2014_2.shp"),
+        path=Path("Input_data/Countries/GAUL/gaul_2025_l2.shp"),
         admin_level=2,
         country_field="ADM0_NAME",
         name_field="ADM2_NAME",
@@ -149,43 +154,50 @@ DEFAULT_BOUNDARY_PRESET = "bnda_l1"
 
 
 class Paths:
-    """All input paths, resolved from a single base directory.
 
-    The original script built paths with ``cwd + r"\\Input_data\\Irrigated"``,
-    which only works on Windows and breaks the moment the script runs
-    anywhere else (or the cwd isn't what's expected). ``pathlib`` makes
-    this portable and lets every path be constructed and validated in one
-    place.
-    """
+    def __init__(self, base_dir=None):
 
-    def __init__(self, base_dir: Optional[Path | str] = None):
-        self.base_dir = Path(base_dir) if base_dir else Path.cwd()
+        self.base_dir = (
+            Path(base_dir)
+            if base_dir
+            else Path.cwd()
+        )
+
         self.input_data = self.base_dir / "Input_data"
 
-        self.irr_actual = self.input_data / "Irrigated"
-        self.rf_actual = self.input_data / "Rainfed"
+        self.res06_root = self.input_data / "download_res06"
 
-        self.irr_potential = self.input_data / "yx" / "irrigated"
-        self.rf_potential = self.input_data / "yx" / "rainfed"
+        self.res06_har = self.res06_root / "RES06-HAR"
+        self.res06_prd = self.res06_root / "RES06-PRD"
 
-        self.sx2_irr = self.input_data / "sx2" / "irrigated"
-        self.sx2_rf = self.input_data / "sx2" / "rainfed"
+        self.res05_root = self.input_data / "download_res05"
 
-        self.area_pixel = self.input_data / "area_pixel_5arcmin" / "New_AREA_5min1.tif"
+        self.yxx_root = self.res05_root / "YXX"
+        self.suitability_root = self.res05_root / SUITABILITY_DATASET   # or "sx1/sx3"
+
+        self.area_pixel = (
+            self.input_data
+            / "area_pixel_5arcmin"
+            / "New_AREA_5min1.tif"
+        )
 
     def resolve_boundary_path(self, boundary_path: Path) -> Path:
-        """Resolve a (possibly relative) boundary path against base_dir."""
         return (
             boundary_path
             if boundary_path.is_absolute()
             else self.base_dir / boundary_path
         )
 
-    def actual(self, irrigated: bool) -> Path:
-        return self.irr_actual if irrigated else self.rf_actual
+    def harvested_folder(self, irrigated: bool) -> Path:
+        return (
+            self.res06_har / "NA_NA_NA_WSI"
+            if irrigated
+            else self.res06_har / "NA_NA_NA_WSR"
+        )
 
-    def potential(self, irrigated: bool) -> Path:
-        return self.irr_potential if irrigated else self.rf_potential
-
-    def sx2(self, irrigated: bool) -> Path:
-        return self.sx2_irr if irrigated else self.sx2_rf
+    def production_folder(self, irrigated: bool) -> Path:
+        return (
+            self.res06_prd / "NA_NA_NA_WSI"
+            if irrigated
+            else self.res06_prd / "NA_NA_NA_WSR"
+        )
