@@ -138,16 +138,16 @@ BOUNDARY_PRESETS: dict[str, BoundaryConfig] = {
     "gaul_l1": BoundaryConfig(
         path=Path("Input_data/Countries/GAUL/gaul_2025_l1.shp"),
         admin_level=1,
-        country_field="ADM0_NAME",
-        name_field="ADM1_NAME",
-        code_field="ADM1_CODE",
+        country_field="GAUL0_NAME",
+        name_field="GAUL1_NAME",
+        code_field="GAUL1_CODE",
     ),
     "gaul_l2": BoundaryConfig(
         path=Path("Input_data/Countries/GAUL/gaul_2025_l2.shp"),
         admin_level=2,
-        country_field="ADM0_NAME",
-        name_field="ADM2_NAME",
-        code_field="ADM2_CODE",
+        country_field="GAUL0_NAME",
+        name_field="GAUL2_NAME",
+        code_field="GAUL2_CODE",
     ),
 }
 DEFAULT_BOUNDARY_PRESET = "bnda_l1"
@@ -165,12 +165,12 @@ class Paths:
 
         self.input_data = self.base_dir / "Input_data"
 
-        self.res06_root = self.input_data / "download_res06"
+        self.res06_root = self.input_data / "downloads_res06"
 
         self.res06_har = self.res06_root / "RES06-HAR"
         self.res06_prd = self.res06_root / "RES06-PRD"
 
-        self.res05_root = self.input_data / "download_res05"
+        self.res05_root = self.input_data / "downloads_res05"
 
         self.yxx_root = self.res05_root / "YXX"
         self.suitability_root = self.res05_root / SUITABILITY_DATASET   # or "sx1/sx3"
