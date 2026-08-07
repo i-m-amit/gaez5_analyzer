@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 # ---------------------------------------------------------------------------
 # Run-time flags (previously hardcoded booleans in the middle of the script)
@@ -58,8 +57,17 @@ LIST_COUNTRIES: dict[str, list[str]] = {
     "Ukraine": ["whe", "mze", "brl", "srg", "mlt", "soy", "sfl", "rsd"],
 }
 
-SUITABILITY_DATASET : str = "SX2"
+CROP_CODE_MAPPING: dict[str, str] = {
+    # GAEZ -> Actual statistics
+    "fml": "mlt",  # foxtail millet -> millet
+    # "fiml": "mlt",   # finger millet -> millet
+}
 
+CROPS_TO_IGNORE = {
+    "fiml",
+}
+
+SUITABILITY_DATASET: str = "SX2"
 
 
 @dataclass(frozen=True)
@@ -96,14 +104,12 @@ class BoundaryConfig:
     path: Path
     admin_level: int
     country_field: str
-    name_field: Optional[str] = None
-    code_field: Optional[str] = None
+    name_field: str | None = None
+    code_field: str | None = None
 
     def __post_init__(self):
         if self.admin_level < 0:
-            raise ValueError(
-                f"admin_level must be >= 0, got {self.admin_level!r}"
-            )
+            raise ValueError(f"admin_level must be >= 0, got {self.admin_level!r}")
 
         if self.admin_level > 0 and (
             self.name_field is None or self.code_field is None
@@ -111,7 +117,6 @@ class BoundaryConfig:
             raise ValueError(
                 "name_field and code_field are required when admin_level > 0"
             )
-
 
 
 # ---------------------------------------------------------------------------
@@ -154,14 +159,9 @@ DEFAULT_BOUNDARY_PRESET = "bnda_l1"
 
 
 class Paths:
-
     def __init__(self, base_dir=None):
 
-        self.base_dir = (
-            Path(base_dir)
-            if base_dir
-            else Path.cwd()
-        )
+        self.base_dir = Path(base_dir) if base_dir else Path.cwd()
 
         self.input_data = self.base_dir / "Input_data"
 
@@ -173,13 +173,9 @@ class Paths:
         self.res05_root = self.input_data / "downloads_res05"
 
         self.yxx_root = self.res05_root / "YXX"
-        self.suitability_root = self.res05_root / SUITABILITY_DATASET   # or "sx1/sx3"
+        self.suitability_root = self.res05_root / SUITABILITY_DATASET  # or "sx1/sx3"
 
-        self.area_pixel = (
-            self.input_data
-            / "area_pixel_5arcmin"
-            / "New_AREA_5min1.tif"
-        )
+        self.area_pixel = self.input_data / "area_pixel_5arcmin" / "New_AREA_5min1.tif"
 
     def resolve_boundary_path(self, boundary_path: Path) -> Path:
         return (

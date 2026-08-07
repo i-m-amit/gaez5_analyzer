@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Optional, TypeAlias, cast
+from typing import Any, TypeAlias, cast
 
 import geopandas as gpd
 import numpy as np
@@ -12,7 +12,6 @@ from affine import Affine
 from exactextract import exact_extract
 from exactextract.raster import NumPyRasterSource
 from rasterio.transform import array_bounds
-
 
 # ---------------------------------------------------------------------------
 # Type aliases
@@ -40,13 +39,14 @@ NestedResults: TypeAlias = dict[WaterKey, FileResults]
 # Zonal statistics
 # ---------------------------------------------------------------------------
 
+
 def compute_zonal_sum(
     vector: gpd.GeoDataFrame,
     raster: np.ndarray[Any, Any],
     transform: Affine,
     nodata: float,
-    name_field: Optional[str] = None,
-    code_field: Optional[str] = None,
+    name_field: str | None = None,
+    code_field: str | None = None,
 ) -> pd.DataFrame:
     """Compute zonal sum of a raster for each polygon feature.
 
@@ -56,11 +56,7 @@ def compute_zonal_sum(
     height, width = raster.shape
     xmin, ymin, xmax, ymax = array_bounds(height, width, transform)
 
-    crs_wkt: Optional[str] = (
-        vector.crs.to_wkt()
-        if vector.crs is not None
-        else None
-    )
+    crs_wkt: str | None = vector.crs.to_wkt() if vector.crs is not None else None
 
     raster_source = NumPyRasterSource(
         raster,
@@ -92,8 +88,8 @@ def compute_zonal_sum(
 def stats_to_value(
     stats: pd.DataFrame,
     admin_level: int,
-    name_field: Optional[str] = None,
-    code_field: Optional[str] = None,
+    name_field: str | None = None,
+    code_field: str | None = None,
 ) -> StatValue:
     """Convert exactextract output into scalar or region-level dictionary.
 
@@ -138,9 +134,7 @@ def stats_to_value(
         return float(value) if pd.notna(value) else 0.0
 
     if code_field is None:
-        raise ValueError(
-            "code_field are required for multi-feature outputs."
-        )
+        raise ValueError("code_field are required for multi-feature outputs.")
 
     if name_field is not None and name_field not in stats.columns:
         raise ValueError(f"name_field '{name_field}' not found in stats output.")
@@ -166,6 +160,7 @@ def stats_to_value(
 # ---------------------------------------------------------------------------
 # Filename parsing
 # ---------------------------------------------------------------------------
+
 
 def crop_from_file_name(file_name: str) -> str:
     """Extract crop code from old and new filename formats.
@@ -225,6 +220,7 @@ def rename_crop_index(df: pd.DataFrame) -> pd.DataFrame:
 # Nested results to DataFrame
 # ---------------------------------------------------------------------------
 
+
 def results_to_dataframe(
     nested_results: NestedResults,
     admin_level: int,
@@ -261,7 +257,6 @@ def results_to_dataframe(
         for file_name, zone_results in files.items():
             for zone_name, metrics in zone_results.items():
                 for metric, value in metrics.items():
-
                     if value is None or isinstance(value, float):
                         flat_rows.append(
                             {
@@ -322,10 +317,7 @@ def results_to_dataframe(
             f"Missing expected index columns in flattened results: {missing_cols}"
         )
 
-    available_value_columns = [
-        col for col in value_columns
-        if col in df.columns
-    ]
+    available_value_columns = [col for col in value_columns if col in df.columns]
 
     if not available_value_columns:
         return pd.DataFrame(
@@ -333,11 +325,14 @@ def results_to_dataframe(
             columns=value_columns,
         )
 
-    pivoted = cast(pd.DataFrame, df.pivot_table(
-        index=index_cols,
-        values=available_value_columns,
-        aggfunc="max",
-    ),)
+    pivoted = cast(
+        pd.DataFrame,
+        df.pivot_table(
+            index=index_cols,
+            values=available_value_columns,
+            aggfunc="max",
+        ),
+    )
 
     # Ensure all requested value columns are present, even if missing in results.
     for col in value_columns:
@@ -350,6 +345,7 @@ def results_to_dataframe(
 # ---------------------------------------------------------------------------
 # Water split
 # ---------------------------------------------------------------------------
+
 
 def split_by_water(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Split a pivoted DataFrame into irrigated and rainfed tables.
