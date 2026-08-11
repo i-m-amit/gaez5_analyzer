@@ -34,13 +34,6 @@ ACTUAL_VALUE_COLUMNS = [
     "Actual_Production_2020_irrigated (t)",
 ]
 
-POTENTIAL_VALUE_COLUMNS = [
-    "Potential_Production_rainfed (t)",
-    "Potential_Production_irrigated (t)",
-    f"Potential_Production_rainfed_{config.SUITABILITY_DATASET} (t)",
-    f"Potential_Production_irrigated_{config.SUITABILITY_DATASET} (t)",
-]
-
 
 @dataclass(frozen=True)
 class WaterMode:
@@ -71,10 +64,25 @@ WATER_MODES = [
     WaterMode("irr", "irrigated", True),
 ]
 
+# Each water mode has two management (input) levels: high-input and
+# low-input. These used to be collapsed into a single "best of the two"
+# raster via a per-pixel max -- see compute_potential_values -- but are now
+# processed and reported independently, so both are listed explicitly
+# rather than just picking a winner.
 POTENTIAL_MANAGEMENT_GROUPS = {
     "irr": {"HILM", "LILM"},
     "rf": {"HRLM", "LRLM"},
 }
+
+POTENTIAL_VALUE_COLUMNS = [
+    col
+    for mode in WATER_MODES
+    for management in sorted(POTENTIAL_MANAGEMENT_GROUPS[mode.key])
+    for col in (
+        f"Potential_Production_{mode.long_key}_{management} (t)",
+        f"Potential_Production_{mode.long_key}_{management}_{config.SUITABILITY_DATASET} (t)",
+    )
+]
 
 
 country_boundaries: dict[str, gpd.GeoDataFrame] = {}
@@ -448,6 +456,17 @@ def compute_potential_values(
     Management mapping:
         HILM, LILM -> irrigated
         HRLM, LRLM -> rainfed
+
+    Each management (input) level is computed and reported SEPARATELY.
+    This used to stack the two management rasters (e.g. HILM and LILM) and
+    take a per-pixel max -- reporting only whichever management yielded
+    more at each pixel, blended into one "best of" raster -- which hid the
+    high-input vs low-input distinction entirely. Now each management level
+    is read, scaled, masked, zonal-summed, and reported on its own, with
+    output columns suffixed by the raw management code (e.g.
+    "Potential_Production_rainfed_HRLM (t)",
+    "Potential_Production_rainfed_LRLM (t)"). There's no "winner" to pick
+    anymore, so the stack/argmax/take_along_axis machinery is gone too.
     """
 
     with rasterio.open(paths.area_pixel) as src:
@@ -464,17 +483,36 @@ def compute_potential_values(
     for mode in WATER_MODES:
         logger.info("Computing potential values: %s case", mode.long_key)
 
-        valid_managements = POTENTIAL_MANAGEMENT_GROUPS[mode.key]
+        valid_managements = sorted(POTENTIAL_MANAGEMENT_GROUPS[mode.key])
 
         dicts_pot: dict[str, dict[str, Any]] = {}
 
         for crop_type in unique_crop_types:
             crop_type = crop_type.lower()
 
-            # Select management-specific YXX/SX* pairs for this crop and water mode
-            raster_pairs: list[tuple[str, Path, Path]] = []
+            # Actual harvested area doesn't depend on management level, so
+            # look it up once per crop/water case rather than once per
+            # management. Uses .get() rather than a raw dict index: a crop
+            # can be present in the RES05 potential/suitability data but
+            # have no matching RES06-HAR raster at all (missing file,
+            # naming mismatch, or a crop that's simply not in the actual
+            # dataset for this water case) -- skip cleanly with a clear
+            # reason instead of crashing the whole run on a KeyError.
+            har_mask = har_layers.get((mode.key, crop_type))
+            if har_mask is None:
+                logger.warning(
+                    "No actual harvested area raster found for crop=%r (%s) -- "
+                    "skipping potential production for this crop/water "
+                    "combination (potential production can't be masked by "
+                    "actual harvested area without it).",
+                    crop_type,
+                    mode.long_key,
+                )
+                continue
 
-            for management in sorted(valid_managements):
+            dicts_zones: dict[str, dict[str, Any]] = {}
+
+            for management in valid_managements:
                 yxx_path = yxx_lookup.get((crop_type, management))
                 suitability_path = suitability_lookup.get((crop_type, management))
 
@@ -494,135 +532,93 @@ def compute_potential_values(
                     )
                     continue
 
-                raster_pairs.append((management, yxx_path, suitability_path))
+                logger.debug(
+                    "  %s %s %s: yxx=%s sx=%s",
+                    crop_type,
+                    mode.long_key,
+                    management,
+                    yxx_path.name,
+                    suitability_path.name,
+                )
 
-            if not raster_pairs:
+                with rasterio.open(yxx_path) as src:
+                    yield_data = src.read(1)
+                    transform = src.transform
+
+                with rasterio.open(suitability_path) as src:
+                    suitability_data = src.read(1)
+
+                scale_factor = 0.001 / conversion_factors[crop_type]
+
+                # Potential yield, t/ha
+                output_raster = scale_raster(yield_data, scale_factor)
+                output_raster = np.where(har_mask == 0, 0, output_raster)
+
+                # Suitability-adjusted potential yield
+                output_raster_suitability = scale_raster_with_suitability(
+                    yield_data,
+                    scale_factor,
+                    suitability_data,
+                )
+
+                # Production based on actual harvested area
+                pot_prod = output_raster * har_mask
+
+                # Suitability-adjusted production based on suitable pixel area
+                pot_prod_suitability = output_raster_suitability * area_pixel_ha
+
+                prod_col = f"Potential_Production_{mode.long_key}_{management} (t)"
+                prod_sx_col = (
+                    f"Potential_Production_{mode.long_key}_{management}_"
+                    f"{config.SUITABILITY_DATASET} (t)"
+                )
+
+                for zone_name, vector in iter_processing_zones(
+                    zone_cfg,
+                    list_countries,
+                    country_boundaries,
+                    crop_type,
+                ):
+                    stats_prod = compute_zonal_sum(
+                        vector,
+                        pot_prod,
+                        transform,
+                        nodata=0,
+                        name_field=zone_cfg.name_field,
+                        code_field=zone_cfg.code_field,
+                    )
+
+                    stats_prod_suitability = compute_zonal_sum(
+                        vector,
+                        pot_prod_suitability,
+                        transform,
+                        nodata=0,
+                        name_field=zone_cfg.name_field,
+                        code_field=zone_cfg.code_field,
+                    )
+
+                    zone_metrics = dicts_zones.setdefault(zone_name, {})
+                    zone_metrics[prod_col] = stats_to_value(
+                        stats_prod,
+                        zone_cfg.level,
+                        zone_cfg.name_field,
+                        zone_cfg.code_field,
+                    )
+                    zone_metrics[prod_sx_col] = stats_to_value(
+                        stats_prod_suitability,
+                        zone_cfg.level,
+                        zone_cfg.name_field,
+                        zone_cfg.code_field,
+                    )
+
+            if not dicts_zones:
                 logger.warning(
                     "No RES05 YXX/SX* raster pairs found for crop=%s, mode=%s",
                     crop_type,
                     mode.long_key,
                 )
-                continue
 
-            logger.debug(
-                "  %s %s management rasters: %s",
-                crop_type,
-                mode.long_key,
-                [(m, y.name, s.name) for m, y, s in raster_pairs],
-            )
-
-            rasters_crop: list[np.ndarray] = []
-            rasters_suitability: list[np.ndarray] = []
-            transform = None
-
-            # Important: read YXX and SX* in the same management order
-            for management, yxx_path, suitability_path in raster_pairs:
-                with rasterio.open(yxx_path) as src:
-                    rasters_crop.append(src.read(1))
-                    transform = src.transform
-
-                with rasterio.open(suitability_path) as src:
-                    rasters_suitability.append(src.read(1))
-
-            assert transform is not None
-
-            # Stack potential yield rasters by management class
-            stacked_crop = np.stack(rasters_crop, axis=0)
-
-            # Select the highest potential yield cell-by-cell
-            yield_data = np.max(stacked_crop, axis=0)
-            max_indices = np.argmax(stacked_crop, axis=0)
-
-            # Stack SX* rasters in the same order
-            stacked_suitability = np.stack(rasters_suitability, axis=0)
-
-            # Select the SX* value corresponding to the management class
-            # that produced the maximum potential yield
-            suitability_data = np.take_along_axis(
-                stacked_suitability,
-                max_indices[None, :, :],
-                axis=0,
-            ).squeeze(0)
-
-            scale_factor = 0.001 / conversion_factors[crop_type]
-
-            # Potential yield, t/ha
-            output_raster = scale_raster(
-                yield_data,
-                scale_factor,
-            )
-
-            # Suitability-adjusted potential yield
-            output_raster_suitability = scale_raster_with_suitability(
-                yield_data,
-                scale_factor,
-                suitability_data,
-            )
-
-            # Mask standard potential yields by actual harvested area
-            har_mask = har_layers[(mode.key, crop_type)]
-            # alternative to avoid key error
-            # har_mask = har_layers.get((mode.key, crop_type))
-            if har_mask is None:
-                logger.warning(
-                    "No actual harvested area raster found for crop=%r (%s) -- "
-                    "skipping potential production for this crop/water "
-                    "combination (potential production can't be masked by "
-                    "actual harvested area without it).",
-                    crop_type,
-                    mode.long_key,
-                )
-                continue
-            output_raster = np.where(har_mask == 0, 0, output_raster)
-
-            # Production based on actual harvested area
-            pot_prod = output_raster * har_mask
-
-            # Suitability-adjusted production based on suitable pixel area
-            pot_prod_suitability = output_raster_suitability * area_pixel_ha
-
-            dicts_countries: dict[str, dict[str, Any]] = {}
-
-            for zone_name, vector in iter_processing_zones(
-                zone_cfg,
-                list_countries,
-                country_boundaries,
-                crop_type,
-            ):
-                stats_prod = compute_zonal_sum(
-                    vector,
-                    pot_prod,
-                    transform,
-                    nodata=0,
-                    name_field=zone_cfg.name_field,
-                    code_field=zone_cfg.code_field,
-                )
-
-                stats_prod_suitability = compute_zonal_sum(
-                    vector,
-                    pot_prod_suitability,
-                    transform,
-                    nodata=0,
-                    name_field=zone_cfg.name_field,
-                    code_field=zone_cfg.code_field,
-                )
-
-                dicts_countries[zone_name] = {
-                    f"Potential_Production_{mode.long_key} (t)": stats_to_value(
-                        stats_prod,
-                        zone_cfg.level,
-                        zone_cfg.name_field,
-                        zone_cfg.code_field,
-                    ),
-                    f"Potential_Production_{mode.long_key}_{config.SUITABILITY_DATASET} (t)": stats_to_value(
-                        stats_prod_suitability,
-                        zone_cfg.level,
-                        zone_cfg.name_field,
-                        zone_cfg.code_field,
-                    ),
-                }
-
-            dicts_pot[crop_type] = dicts_countries
+            dicts_pot[crop_type] = dicts_zones
 
         results_pot[mode.key] = dicts_pot
 
@@ -727,46 +723,47 @@ def build_actual_table(df_pivot: pd.DataFrame) -> pd.DataFrame:
 def build_final_table(
     merged_actual: pd.DataFrame, df_potential_pivot: pd.DataFrame
 ) -> pd.DataFrame:
-    """Merge potential-value columns onto actual-values and compute yields."""
+    """Merge potential-value columns onto actual-values and compute yields.
+
+    Potential production/yield are reported separately per management
+    (input) level -- e.g. HRLM and LRLM show up as distinct column pairs
+    rather than being collapsed into one "best of" column -- see
+    compute_potential_values.
+    """
     irr, rf = split_by_water(df_potential_pivot)
     irr = rename_crop_index(irr)
     rf = rename_crop_index(rf)
 
     merged = merged_actual.copy()
+    water_frames = {"rainfed": rf, "irrigated": irr}
 
-    potential_cols = [
-        ("Potential_Production_rainfed (t)", rf),
-        ("Potential_Production_irrigated (t)", irr),
-        (f"Potential_Production_rainfed_{config.SUITABILITY_DATASET} (t)", rf),
-        (f"Potential_Production_irrigated_{config.SUITABILITY_DATASET} (t)", irr),
-    ]
-    for col_name, src_df in potential_cols:
-        if not merged.index.equals(src_df.index):
-            raise ValueError(
-                f"Index mismatch when merging {col_name}: "
-                f"{merged.index.names} vs {src_df.index.names}"
+    for mode in WATER_MODES:
+        src_df = water_frames[mode.long_key]
+        har_col = f"Actual_Area_Harvested_2020_{mode.long_key} (ha)"
+
+        for management in sorted(POTENTIAL_MANAGEMENT_GROUPS[mode.key]):
+            prod_col = f"Potential_Production_{mode.long_key}_{management} (t)"
+            prod_sx_col = (
+                f"Potential_Production_{mode.long_key}_{management}_"
+                f"{config.SUITABILITY_DATASET} (t)"
             )
-        merged[col_name] = src_df[col_name]
+            yield_col = f"Potential_Yield_{mode.long_key}_{management} (t/ha)"
+            yield_sx_col = (
+                f"Potential_Yield_{mode.long_key}_{management}_"
+                f"{config.SUITABILITY_DATASET} (t/ha)"
+            )
 
-    # Calculate standard potential yields
-    merged["Potential_Yield_rainfed (t)"] = (
-        merged["Potential_Production_rainfed (t)"]
-        / merged["Actual_Area_Harvested_2020_rainfed (ha)"]
-    )
-    merged["Potential_Yield_irrigated (t)"] = (
-        merged["Potential_Production_irrigated (t)"]
-        / merged["Actual_Area_Harvested_2020_irrigated (ha)"]
-    )
+            if not merged.index.equals(src_df.index):
+                raise ValueError(
+                    f"Index mismatch when merging {prod_col}: "
+                    f"{merged.index.names} vs {src_df.index.names}"
+                )
 
-    # Calculate suitability-adjusted potential yields
-    merged[f"Potential_Yield_rainfed_{config.SUITABILITY_DATASET} (t)"] = (
-        merged[f"Potential_Production_rainfed_{config.SUITABILITY_DATASET} (t)"]
-        / merged["Actual_Area_Harvested_2020_rainfed (ha)"]
-    )
-    merged[f"Potential_Yield_irrigated_{config.SUITABILITY_DATASET} (t)"] = (
-        merged[f"Potential_Production_irrigated_{config.SUITABILITY_DATASET} (t)"]
-        / merged["Actual_Area_Harvested_2020_irrigated (ha)"]
-    )
+            merged[prod_col] = src_df[prod_col]
+            merged[prod_sx_col] = src_df[prod_sx_col]
+            merged[yield_col] = merged[prod_col] / merged[har_col]
+            merged[yield_sx_col] = merged[prod_sx_col] / merged[har_col]
+
     return merged
 
 
