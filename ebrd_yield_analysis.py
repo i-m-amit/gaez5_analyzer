@@ -8,7 +8,7 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, cast
+from typing import Any, cast
 
 import geopandas as gpd
 import numpy as np
@@ -60,9 +60,9 @@ class ZoneConfig:
 
     mode: str
     path: Path
-    country_field: Optional[str]
-    name_field: Optional[str]
-    code_field: Optional[str]
+    country_field: str|None
+    name_field: str|None
+    code_field: str|None
     level: int
 
 
@@ -85,7 +85,7 @@ country_boundaries: dict[str, gpd.GeoDataFrame] = {}
 
 
 def select_countries(
-    all_countries: dict[str, list[str]], subset: Optional[list[str]]
+    all_countries: dict[str, list[str]], subset: list[str]|None
 ) -> dict[str, list[str]]:
     """Return requested subset of countries or all if none specified."""
     if not subset:
@@ -97,9 +97,9 @@ def select_countries(
 
 
 def build_crop_selection(
-    countries_subset: Optional[list[str]],
-    crops_override: Optional[list[str]],
-    crop_map_path: Optional[Path],
+    countries_subset: list[str]|None,
+    crops_override: list[str]|None,
+    crop_map_path: Path|None,
 ) -> dict[str, list[str]]:
     """Build the working ``{country: [crop_code, ...]}`` map for this run."""
     if crop_map_path is not None:
@@ -775,7 +775,7 @@ def build_final_table(
 # =============================================================================
 
 
-def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+def parse_args(argv: list[str]|None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -888,7 +888,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Optional[list[str]] = None) -> None:
+def main(argv: list[str]|None = None) -> None:
     args = parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
