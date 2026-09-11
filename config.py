@@ -51,7 +51,7 @@ CONVERSION_FACTORS: dict[str, float] = {
 # see resolve_crop_selection() in ebrd_yield_analysis.py.
 # ---------------------------------------------------------------------------
 LIST_COUNTRIES: dict[str, list[str]] = {
-    "Moldova": ["whe", "mze", "brl", "srg", "mlt", "soy", "sfl", "rsd"],
+    "Republic of Moldova": ["whe", "mze", "brl", "srg", "mlt", "soy", "sfl", "rsd"],
     "Romania": ["whe", "mze", "brl", "srg", "mlt", "soy", "sfl", "rsd"],
     "Serbia": ["whe", "mze", "brl", "srg", "mlt", "soy", "sfl", "rsd"],
     "Ukraine": ["whe", "mze", "brl", "srg", "mlt", "soy", "sfl", "rsd"],

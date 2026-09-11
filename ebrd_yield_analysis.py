@@ -949,7 +949,7 @@ def main(argv: list[str]|None = None) -> None:
 
     # Merge final table and write output
     merged_final = build_final_table(merged_actual, df_potential_pivot)
-    output_name = f"Results_EBRD_rev6_{zone_cfg.mode}_level{zone_cfg.level}.csv"
+    output_name = f"Results_EBRD_rev9_{zone_cfg.mode}_level{zone_cfg.level}.csv"
     merged_final.to_csv(output_name, index=True, encoding="utf-8")
     logger.info("Successfully wrote output to %s", output_name)
 
