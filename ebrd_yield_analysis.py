@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -53,9 +55,9 @@ class ZoneConfig:
 
     mode: str
     path: Path
-    country_field: str|None
-    name_field: str|None
-    code_field: str|None
+    country_field: str | None
+    name_field: str | None
+    code_field: str | None
     level: int
 
 
@@ -69,21 +71,111 @@ WATER_MODES = [
 # raster via a per-pixel max -- see compute_potential_values -- but are now
 # processed and reported independently, so both are listed explicitly
 # rather than just picking a winner.
-POTENTIAL_MANAGEMENT_GROUPS = {
-    "irr": {"HILM", "LILM"},
-    "rf": {"HRLM", "LRLM"},
+# POTENTIAL_MANAGEMENT_GROUPS = {
+#     "irr": {"HILM", "LILM"},
+#     "rf": {"HRLM", "LRLM"},
+# }
+MANAGEMENT_TO_WATER = {
+    "HILM": "irr",
+    "HRLM": "rf",
+    "LILM": "irr",
+    "LRLM": "rf",
 }
 
-POTENTIAL_VALUE_COLUMNS = [
-    col
-    for mode in WATER_MODES
-    for management in sorted(POTENTIAL_MANAGEMENT_GROUPS[mode.key])
-    for col in (
-        f"Potential_Production_{mode.long_key}_{management} (t)",
-        f"Potential_Production_{mode.long_key}_{management}_{config.SUITABILITY_DATASET} (t)",
-    )
-]
+# POTENTIAL_VALUE_COLUMNS = [
+#     col
+#     for mode in WATER_MODES
+#     for management in sorted(POTENTIAL_MANAGEMENT_GROUPS[mode.key])
+#     for col in (
+#         f"Potential_Production_{mode.long_key}_{management} (t)",
+#         f"Potential_Production_{mode.long_key}_{management}_{config.SUITABILITY_DATASET} (t)",
+#     )
+# ]
+SCENARIO_FOLDER_PATTERN = re.compile(
+    r"^(?P<window>[A-Z]{2}\d{4})_"
+    r"(?P<climate_product>[A-Z0-9-]+)_"
+    r"(?P<ssp>SSP\d{3})_"
+    r"(?P<management>[A-Z0-9]+)$",
+    flags=re.IGNORECASE,
+)
 
+
+@dataclass(frozen=True, order=True)
+class PotentialScenario:
+    """Metadata encoded in a future RES05 scenario folder."""
+
+    window: str
+    climate_product: str
+    ssp: str
+    management: str
+
+    @property
+    def water_key(self) -> str:
+        try:
+            return MANAGEMENT_TO_WATER[self.management]
+        except KeyError as exc:
+            raise ValueError(
+                f"Unknown management code: {self.management!r}"
+            ) from exc
+
+    @property
+    def water_long_key(self) -> str:
+        return {
+            "irr": "irrigated",
+            "rf": "rainfed",
+        }[self.water_key]
+
+    @property
+    def output_tag(self) -> str:
+        """Compact identifier safe for output column names."""
+        return (
+            f"{self.window}_"
+            f"{self.climate_product}_"
+            f"{self.ssp}_"
+            f"{self.management}"
+        )
+
+
+def parse_scenario_folder(folder_name: str) -> PotentialScenario:
+    """Parse names such as FP2140_ENSEMBLE_SSP126_HILM."""
+
+    match = SCENARIO_FOLDER_PATTERN.fullmatch(folder_name)
+
+    if match is None:
+        raise ValueError(
+            "Unexpected future scenario folder name: "
+            f"{folder_name!r}. Expected a name such as "
+            "'FP2140_ENSEMBLE_SSP126_HILM'."
+        )
+
+    values = {
+        key: value.upper()
+        for key, value in match.groupdict().items()
+    }
+
+    return PotentialScenario(**values)
+
+def scenario_from_raster_path(
+    raster_path: Path,
+    root: Path,
+) -> PotentialScenario | None:
+    """Return scenario metadata found between root and the raster."""
+
+    try:
+        relative_path = raster_path.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(
+            f"Raster {raster_path} is not below scenario root {root}"
+        ) from exc
+
+    # Search from the raster's nearest parent upwards.
+    folder_parts = relative_path.parts[:-1]
+
+    for folder_name in reversed(folder_parts):
+        if SCENARIO_FOLDER_PATTERN.fullmatch(folder_name):
+            return parse_scenario_folder(folder_name)
+
+    return None
 
 country_boundaries: dict[str, gpd.GeoDataFrame] = {}
 
@@ -93,7 +185,7 @@ country_boundaries: dict[str, gpd.GeoDataFrame] = {}
 
 
 def select_countries(
-    all_countries: dict[str, list[str]], subset: list[str]|None
+    all_countries: dict[str, list[str]], subset: list[str] | None
 ) -> dict[str, list[str]]:
     """Return requested subset of countries or all if none specified."""
     if not subset:
@@ -105,9 +197,9 @@ def select_countries(
 
 
 def build_crop_selection(
-    countries_subset: list[str]|None,
-    crops_override: list[str]|None,
-    crop_map_path: Path|None,
+    countries_subset: list[str] | None,
+    crops_override: list[str] | None,
+    crop_map_path: Path | None,
 ) -> dict[str, list[str]]:
     """Build the working ``{country: [crop_code, ...]}`` map for this run."""
     if crop_map_path is not None:
@@ -316,6 +408,15 @@ def compute_actual_values(
         for filepath in raster_files:
             file_name = filepath.name
             dataset, crop_type, water_code = parse_res06_filename(filepath)
+            unique_crop_types = sorted(
+                {
+                    crop
+                    for crops in list_countries.values()
+                    for crop in crops
+                }
+            )
+            crop_type = normalise_crop_code(crop_type)
+
 
             if crop_type not in unique_crop_types:
                 continue
@@ -409,28 +510,73 @@ def parse_res05_filename(path: Path) -> tuple[str, str, str]:
 
 
 def build_res05_lookup(
-    root: Path, expected_dataset: str
-) -> dict[tuple[str, str], Path]:
-    """Build RES05 raster lookup keyed by (crop, management)."""
+    root: Path,
+    expected_dataset: str,
+) -> dict[tuple[PotentialScenario, str], Path]:
+    """Build lookup keyed by future scenario and crop.
 
-    lookup: dict[tuple[str, str], Path] = {}
+    Key
+    ---
+    (PotentialScenario, crop_code)
+    """
+
+    lookup: dict[tuple[PotentialScenario, str], Path] = {}
 
     if not root.exists():
         raise FileNotFoundError(f"RES05 folder not found: {root}")
 
-    for fp in sorted(root.rglob("*.tif")):
-        dataset, crop, management = parse_res05_filename(fp)
+    raster_files = sorted(
+        fp for fp in root.rglob("*.tif")
+        if fp.is_file()
+    )
+
+    if not raster_files:
+        raise FileNotFoundError(f"No RES05 rasters found below: {root}")
+
+    for fp in raster_files:
+        dataset, crop, filename_management = parse_res05_filename(fp)
+
         if dataset != expected_dataset:
             continue
-        crop = crop.lower()
+
+        scenario = scenario_from_raster_path(fp, root)
+
+        if scenario is None:
+            logger.debug(
+                "Skipping RES05 raster outside a recognised future "
+                "scenario folder: %s",
+                fp,
+            )
+            continue
+
+        if scenario.management not in MANAGEMENT_TO_WATER:
+            logger.warning(
+                "Skipping unsupported management code %s in %s",
+                scenario.management,
+                fp,
+            )
+            continue
+
+        if filename_management != scenario.management:
+            raise ValueError(
+                "Management mismatch between folder and filename: "
+                f"folder={scenario.management}, "
+                f"filename={filename_management}, "
+                f"file={fp}"
+            )
+
+        crop = normalise_crop_code(crop)
+
         if crop in config.CROPS_TO_IGNORE:
             continue
-        crop = config.CROP_CODE_MAPPING.get(crop, crop)
-        key = (crop, management)
+
+
+        key = (scenario, crop)
 
         if key in lookup:
             raise ValueError(
-                f"Duplicate RES05 raster for crop={crop}* management={management}: "
+                "Duplicate RES05 raster for "
+                f"scenario={scenario.output_tag}, crop={crop}: "
                 f"{lookup[key]} and {fp}"
             )
 
@@ -438,6 +584,84 @@ def build_res05_lookup(
 
     return lookup
 
+def build_optional_res05_lookup(
+    root: Path,
+    expected_dataset: str,
+) -> dict[tuple[PotentialScenario, str], Path]:
+    """Build an optional RES05 lookup.
+
+    Return an empty lookup if the directory or matching rasters
+    are unavailable.
+    """
+
+    if not root.exists():
+        logger.info(
+            "Optional RES05 folder is unavailable: %s",
+            root,
+        )
+        return {}
+
+    raster_files = [
+        fp
+        for fp in root.rglob("*.tif")
+        if fp.is_file()
+    ]
+
+    if not raster_files:
+        logger.info(
+            "No optional RES05 TIFF files found below: %s",
+            root,
+        )
+        return {}
+
+    return build_res05_lookup(
+        root,
+        expected_dataset,
+    )
+
+def select_potential_scenarios(
+    yxx_lookup: dict[tuple[PotentialScenario, str], Path],
+    climate_windows: set[str] | None = None,
+    ssps: set[str] | None = None,
+    climate_products: set[str] | None = None,
+    managements: set[str] | None = None,
+) -> list:
+    """Return unique discovered scenarios matching optional filters."""
+
+    discovered = {
+        scenario
+        for scenario, _crop in yxx_lookup
+    }
+
+    selected = [
+        scenario
+        for scenario in discovered
+        if climate_windows is None
+        or scenario.window in climate_windows
+    ]
+
+    selected = [
+        scenario
+        for scenario in selected
+        if ssps is None
+        or scenario.ssp in ssps
+    ]
+
+    selected = [
+        scenario
+        for scenario in selected
+        if climate_products is None
+        or scenario.climate_product in climate_products
+    ]
+
+    selected = [
+        scenario
+        for scenario in selected
+        if managements is None
+        or scenario.management in managements
+    ]
+
+    return sorted(selected)
 
 def compute_potential_values(
     paths: config.Paths,
@@ -447,7 +671,11 @@ def compute_potential_values(
     zone_cfg: ZoneConfig,
     har_layers: dict[tuple[str, str], np.ndarray],
     conversion_factors: dict[str, float],
-) -> dict[str, Any]:
+    climate_windows: set[str] | None = None,
+    ssps: set[str] | None = None,
+    climate_products: set[str] | None = None,
+    managements: set[str] | None = None,
+) -> tuple[dict[str, Any], list[str], list[PotentialScenario]]:
     """Zonal sums of potential production using RES05 YXX/SX* filenames.
 
     RES05 potential yield and suitability files are organised by management
@@ -470,160 +698,287 @@ def compute_potential_values(
     """
 
     with rasterio.open(paths.area_pixel) as src:
-        area_pixel_ha = src.read(1) * 100.0  # km2 -> ha
+        area_pixel_ha = src.read(1) * 100.0
 
-    # Build filename-based lookups once
-    yxx_lookup = build_res05_lookup(paths.yxx_root, "RES05-YXX")
-    suitability_lookup = build_res05_lookup(
-        paths.suitability_root, f"RES05-{config.SUITABILITY_DATASET}"
+    yxx_lookup = build_res05_lookup(
+        paths.yxx_root,
+        "RES05-YXX",
     )
 
-    results_pot: dict[str, Any] = {}
+    suitability_lookup = build_optional_res05_lookup(
+        paths.suitability_root,
+        f"RES05-{config.SUITABILITY_DATASET}",
+    )
 
-    for mode in WATER_MODES:
-        logger.info("Computing potential values: %s case", mode.long_key)
+    scenarios = select_potential_scenarios(
+        yxx_lookup=yxx_lookup,
+        climate_windows=climate_windows,
+        ssps=ssps,
+        climate_products=climate_products,
+        managements=managements,
+    )
 
-        valid_managements = sorted(POTENTIAL_MANAGEMENT_GROUPS[mode.key])
+    if not scenarios:
+        raise ValueError(
+            "No future potential scenarios matched the requested filters."
+        )
 
-        dicts_pot: dict[str, dict[str, Any]] = {}
+    logger.info(
+        "Selected future scenarios: %s",
+        [scenario.output_tag for scenario in scenarios],
+    )
 
-        for crop_type in unique_crop_types:
-            crop_type = crop_type.lower()
+    results_pot: dict[str, Any] = {
+        "rf": {},
+        "irr": {},
+    }
 
-            # Actual harvested area doesn't depend on management level, so
-            # look it up once per crop/water case rather than once per
-            # management. Uses .get() rather than a raw dict index: a crop
-            # can be present in the RES05 potential/suitability data but
-            # have no matching RES06-HAR raster at all (missing file,
-            # naming mismatch, or a crop that's simply not in the actual
-            # dataset for this water case) -- skip cleanly with a clear
-            # reason instead of crashing the whole run on a KeyError.
-            har_mask = har_layers.get((mode.key, crop_type))
-            if har_mask is None:
-                logger.warning(
-                    "No actual harvested area raster found for crop=%r (%s) -- "
-                    "skipping potential production for this crop/water "
-                    "combination (potential production can't be masked by "
-                    "actual harvested area without it).",
+    potential_value_columns: list[str] = []
+
+    for scenario in scenarios:
+        mode_key = scenario.water_key
+        mode_long_key = scenario.water_long_key
+
+        logger.info(
+            "Computing scenario=%s, water=%s",
+            scenario.output_tag,
+            mode_long_key,
+        )
+
+        scenario_prod_col = (
+            f"Potential_Production_{mode_long_key}_"
+            f"{scenario.output_tag} (t)"
+        )
+
+        scenario_prod_sx_col = (
+            f"Potential_Production_{mode_long_key}_"
+            f"{scenario.output_tag}_"
+            f"{config.SUITABILITY_DATASET} (t)"
+        )
+
+        potential_value_columns.extend(
+            [
+                scenario_prod_col,
+                scenario_prod_sx_col,
+            ]
+        )
+
+        mode_results = results_pot[mode_key]
+
+        for crop_type_raw in unique_crop_types:
+            crop_type = crop_type_raw.lower()
+            crop_type = config.CROP_CODE_MAPPING.get(
+                crop_type,
+                crop_type,
+            )
+
+            yxx_path = yxx_lookup.get(
+                (scenario, crop_type)
+            )
+
+            suitability_path = suitability_lookup.get(
+                (scenario, crop_type)
+            )
+
+            # YXX is essential for future potential yield.
+            if yxx_path is None:
+                logger.debug(
+                    "Missing YXX raster: scenario=%s, crop=%s; "
+                    "skipping this crop-scenario combination",
+                    scenario.output_tag,
                     crop_type,
-                    mode.long_key,
                 )
                 continue
 
-            dicts_zones: dict[str, dict[str, Any]] = {}
-
-            for management in valid_managements:
-                yxx_path = yxx_lookup.get((crop_type, management))
-                suitability_path = suitability_lookup.get((crop_type, management))
-
-                if yxx_path is None:
-                    logger.debug(
-                        "Missing YXX raster for crop=%s management=%s",
-                        crop_type,
-                        management,
-                    )
-                    continue
-
-                if suitability_path is None:
-                    logger.debug(
-                        "Missing SX* raster for crop=%s management=%s",
-                        crop_type,
-                        management,
-                    )
-                    continue
-
-                logger.debug(
-                    "  %s %s %s: yxx=%s sx=%s",
+            # Suitability is optional.
+            if suitability_path is None:
+                logger.info(
+                    "No %s raster: scenario=%s, crop=%s; "
+                    "calculating YXX-based metrics only",
+                    config.SUITABILITY_DATASET,
+                    scenario.output_tag,
                     crop_type,
-                    mode.long_key,
-                    management,
-                    yxx_path.name,
-                    suitability_path.name,
                 )
 
-                with rasterio.open(yxx_path) as src:
-                    yield_data = src.read(1)
-                    transform = src.transform
+            har_mask = har_layers.get(
+                (mode_key, crop_type)
+            )
 
+            if har_mask is None:
+                logger.warning(
+                    "No baseline harvested-area raster for "
+                    "crop=%s, water=%s; skipping scenario=%s",
+                    crop_type,
+                    mode_long_key,
+                    scenario.output_tag,
+                )
+                continue
+
+
+            with rasterio.open(yxx_path) as src:
+                yield_data = src.read(1)
+                transform = src.transform
+                yield_shape = src.shape
+                yield_crs = src.crs
+
+            suitability_data: np.ndarray | None = None
+
+            if suitability_path is not None:
                 with rasterio.open(suitability_path) as src:
                     suitability_data = src.read(1)
+                    suitability_shape = src.shape
+                    suitability_crs = src.crs
+                    suitability_transform = src.transform
 
-                scale_factor = 0.001 / conversion_factors[crop_type]
-
-                # Potential yield, t/ha
-                output_raster = scale_raster(yield_data, scale_factor)
-                output_raster = np.where(har_mask == 0, 0, output_raster)
-
-                # Suitability-adjusted potential yield
-                output_raster_suitability = scale_raster_with_suitability(
-                    yield_data,
-                    scale_factor,
-                    suitability_data,
-                )
-
-                # Production based on actual harvested area
-                pot_prod = output_raster * har_mask
-
-                # Suitability-adjusted production based on suitable pixel area
-                pot_prod_suitability = output_raster_suitability * area_pixel_ha
-
-                prod_col = f"Potential_Production_{mode.long_key}_{management} (t)"
-                prod_sx_col = (
-                    f"Potential_Production_{mode.long_key}_{management}_"
-                    f"{config.SUITABILITY_DATASET} (t)"
-                )
-
-                for zone_name, vector in iter_processing_zones(
-                    zone_cfg,
-                    list_countries,
-                    country_boundaries,
-                    crop_type,
-                ):
-                    stats_prod = compute_zonal_sum(
-                        vector,
-                        pot_prod,
-                        transform,
-                        nodata=0,
-                        name_field=zone_cfg.name_field,
-                        code_field=zone_cfg.code_field,
+                if suitability_shape != yield_shape:
+                    raise ValueError(
+                        "YXX and suitability raster shapes differ for "
+                        f"scenario={scenario.output_tag}, crop={crop_type}: "
+                        f"YXX={yield_shape}, "
+                        f"{config.SUITABILITY_DATASET}={suitability_shape}"
                     )
 
+                if suitability_crs != yield_crs:
+                    raise ValueError(
+                        "YXX and suitability raster CRS differ for "
+                        f"scenario={scenario.output_tag}, crop={crop_type}: "
+                        f"YXX={yield_crs}, "
+                        f"{config.SUITABILITY_DATASET}={suitability_crs}"
+                    )
+
+                if not suitability_transform.almost_equals(transform):
+                    raise ValueError(
+                        "YXX and suitability raster transforms differ for "
+                        f"scenario={scenario.output_tag}, crop={crop_type}"
+                    )
+
+            if har_mask.shape != yield_shape:
+                raise ValueError(
+                    "Baseline harvested area and future yield raster "
+                    f"shapes differ for crop={crop_type}, "
+                    f"scenario={scenario.output_tag}: "
+                    f"{har_mask.shape} vs {yield_shape}. "
+                    "The harvested-area raster must be aligned or "
+                    "resampled before multiplication."
+                )
+
+            if area_pixel_ha.shape != yield_shape:
+                raise ValueError(
+                    "Pixel-area and future yield raster shapes differ "
+                    f"for scenario={scenario.output_tag}: "
+                    f"{area_pixel_ha.shape} vs {yield_shape}"
+                )
+
+            if crop_type not in conversion_factors:
+                logger.warning(
+                    "Missing conversion factor for crop=%s; "
+                    "skipping scenario=%s",
+                    crop_type,
+                    scenario.output_tag,
+                )
+                continue
+
+            scale_factor = 0.001 / conversion_factors[crop_type]
+
+            # ---------------------------------------------------------
+            # 1. YXX-based potential yield
+            # ---------------------------------------------------------
+            future_yield = scale_raster(
+                yield_data,
+                scale_factor,
+            )
+
+            # Restrict future yield to the current harvested footprint.
+            future_yield_on_current_area = np.where(
+                har_mask > 0,
+                future_yield,
+                0,
+            )
+
+            # Potential production on the current harvested area.
+            potential_production = (
+                future_yield_on_current_area * har_mask
+            )
+
+            # ---------------------------------------------------------
+            # 2. Optional suitability-adjusted calculation
+            # ---------------------------------------------------------
+            potential_production_suitability = None
+
+            if suitability_data is not None:
+                future_yield_suitability = (
+                    scale_raster_with_suitability(
+                        yield_data,
+                        scale_factor,
+                        suitability_data,
+                    )
+                )
+
+                potential_production_suitability = (
+                    future_yield_suitability * area_pixel_ha
+                )
+
+            # ---------------------------------------------------------
+            # 3. Zonal statistics
+            # ---------------------------------------------------------
+            crop_results = mode_results.setdefault(
+                crop_type,
+                {},
+            )
+
+            for zone_name, vector in iter_processing_zones(
+                zone_cfg,
+                list_countries,
+                country_boundaries,
+                crop_type,
+            ):
+                zone_metrics = crop_results.setdefault(
+                    zone_name,
+                    {},
+                )
+
+                # Always calculate YXX-based production when YXX is present.
+                stats_prod = compute_zonal_sum(
+                    vector,
+                    potential_production,
+                    transform,
+                    nodata=0,
+                    name_field=zone_cfg.name_field,
+                    code_field=zone_cfg.code_field,
+                )
+
+                zone_metrics[scenario_prod_col] = stats_to_value(
+                    stats_prod,
+                    zone_cfg.level,
+                    zone_cfg.name_field,
+                    zone_cfg.code_field,
+                )
+
+                # Calculate suitability-adjusted production only when
+                # a matching suitability raster exists.
+                if potential_production_suitability is not None:
                     stats_prod_suitability = compute_zonal_sum(
                         vector,
-                        pot_prod_suitability,
+                        potential_production_suitability,
                         transform,
                         nodata=0,
                         name_field=zone_cfg.name_field,
                         code_field=zone_cfg.code_field,
                     )
 
-                    zone_metrics = dicts_zones.setdefault(zone_name, {})
-                    zone_metrics[prod_col] = stats_to_value(
-                        stats_prod,
-                        zone_cfg.level,
-                        zone_cfg.name_field,
-                        zone_cfg.code_field,
-                    )
-                    zone_metrics[prod_sx_col] = stats_to_value(
+                    zone_metrics[scenario_prod_sx_col] = stats_to_value(
                         stats_prod_suitability,
                         zone_cfg.level,
                         zone_cfg.name_field,
                         zone_cfg.code_field,
                     )
 
-            if not dicts_zones:
-                logger.warning(
-                    "No RES05 YXX/SX* raster pairs found for crop=%s, mode=%s",
-                    crop_type,
-                    mode.long_key,
-                )
+    # Remove duplicates while retaining insertion order.
+    potential_value_columns = list(
+        dict.fromkeys(potential_value_columns)
+    )
 
-            dicts_pot[crop_type] = dicts_zones
-
-        results_pot[mode.key] = dicts_pot
-
-    return results_pot
-
+    return results_pot, potential_value_columns, scenarios
 
 # =============================================================================
 # Dataframe Transformation Functions
@@ -721,58 +1076,161 @@ def build_actual_table(df_pivot: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_final_table(
-    merged_actual: pd.DataFrame, df_potential_pivot: pd.DataFrame
+    merged_actual: pd.DataFrame,
+    df_potential_pivot: pd.DataFrame,
+    scenarios: list[PotentialScenario],
 ) -> pd.DataFrame:
-    """Merge potential-value columns onto actual-values and compute yields.
+    """Merge available future potential metrics with actual values.
 
-    Potential production/yield are reported separately per management
-    (input) level -- e.g. HRLM and LRLM show up as distinct column pairs
-    rather than being collapsed into one "best of" column -- see
-    compute_potential_values.
+    YXX-based production is handled independently of optional
+    suitability-adjusted production.
     """
+
     irr, rf = split_by_water(df_potential_pivot)
+
     irr = rename_crop_index(irr)
     rf = rename_crop_index(rf)
 
     merged = merged_actual.copy()
-    water_frames = {"rainfed": rf, "irrigated": irr}
 
-    for mode in WATER_MODES:
-        src_df = water_frames[mode.long_key]
-        har_col = f"Actual_Area_Harvested_2020_{mode.long_key} (ha)"
+    water_frames = {
+        "rainfed": rf,
+        "irrigated": irr,
+    }
 
-        for management in sorted(POTENTIAL_MANAGEMENT_GROUPS[mode.key]):
-            prod_col = f"Potential_Production_{mode.long_key}_{management} (t)"
-            prod_sx_col = (
-                f"Potential_Production_{mode.long_key}_{management}_"
-                f"{config.SUITABILITY_DATASET} (t)"
+    for scenario in scenarios:
+        mode_long_key = scenario.water_long_key
+        src_df = water_frames[mode_long_key]
+
+        har_col = (
+            f"Actual_Area_Harvested_2020_"
+            f"{mode_long_key} (ha)"
+        )
+
+        prod_col = (
+            f"Potential_Production_{mode_long_key}_"
+            f"{scenario.output_tag} (t)"
+        )
+
+        prod_sx_col = (
+            f"Potential_Production_{mode_long_key}_"
+            f"{scenario.output_tag}_"
+            f"{config.SUITABILITY_DATASET} (t)"
+        )
+
+        yield_col = (
+            f"Potential_Yield_{mode_long_key}_"
+            f"{scenario.output_tag} (t/ha)"
+        )
+
+        yield_sx_col = (
+            f"Potential_Yield_{mode_long_key}_"
+            f"{scenario.output_tag}_"
+            f"{config.SUITABILITY_DATASET} (t/ha)"
+        )
+
+        if har_col not in merged.columns:
+            logger.warning(
+                "Harvested-area column is unavailable: %s; "
+                "skipping scenario=%s",
+                har_col,
+                scenario.output_tag,
             )
-            yield_col = f"Potential_Yield_{mode.long_key}_{management} (t/ha)"
-            yield_sx_col = (
-                f"Potential_Yield_{mode.long_key}_{management}_"
-                f"{config.SUITABILITY_DATASET} (t/ha)"
+            continue
+
+        scenario_df = src_df.reindex(merged.index)
+
+        harvested_area = merged[har_col].replace(
+            0,
+            np.nan,
+        )
+
+        # -------------------------------------------------
+        # Regular YXX-based production and yield
+        # -------------------------------------------------
+        if (
+            prod_col in scenario_df.columns
+            and scenario_df[prod_col].notna().any()
+        ):
+            merged[prod_col] = scenario_df[prod_col]
+
+            merged[yield_col] = (
+                merged[prod_col] / harvested_area
+            )
+        else:
+            logger.warning(
+                "No valid YXX-based production values for "
+                "scenario=%s, water=%s",
+                scenario.output_tag,
+                mode_long_key,
             )
 
-            if not merged.index.equals(src_df.index):
-                raise ValueError(
-                    f"Index mismatch when merging {prod_col}: "
-                    f"{merged.index.names} vs {src_df.index.names}"
-                )
+        # -------------------------------------------------
+        # Optional suitability-adjusted production and yield
+        # -------------------------------------------------
+        if (
+            prod_sx_col in scenario_df.columns
+            and scenario_df[prod_sx_col].notna().any()
+        ):
+            merged[prod_sx_col] = scenario_df[
+                prod_sx_col
+            ]
 
-            merged[prod_col] = src_df[prod_col]
-            merged[prod_sx_col] = src_df[prod_sx_col]
-            merged[yield_col] = merged[prod_col] / merged[har_col]
-            merged[yield_sx_col] = merged[prod_sx_col] / merged[har_col]
+            merged[yield_sx_col] = (
+                merged[prod_sx_col] / harvested_area
+            )
+        else:
+            logger.info(
+                "No suitability-adjusted values for "
+                "scenario=%s, water=%s",
+                scenario.output_tag,
+                mode_long_key,
+            )
 
     return merged
 
+def normalise_crop_code(crop: str) -> str:
+    crop = crop.strip().lower()
+
+    return config.CROP_CODE_MAPPING.get(
+        crop,
+        crop,
+    )
+
+
+def normalise_crop_selection(
+    crop_selection: dict[str, list[str]],
+) -> dict[str, list[str]]:
+    return {
+        country: [
+            normalise_crop_code(crop)
+            for crop in crops
+        ]
+        for country, crops in crop_selection.items()
+    }
+
+def normalise_filter(
+    values: Iterable[str] | None,
+) -> set[str] | None:
+    """Normalise optional command-line scenario filters."""
+
+    if values is None:
+        return None
+
+    cleaned = {
+        str(value).strip().upper()
+        for value in values
+        if str(value).strip()
+    }
+
+    return cleaned or None
 
 # =============================================================================
 # Execution Control
 # =============================================================================
 
 
-def parse_args(argv: list[str]|None = None) -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -858,6 +1316,47 @@ def parse_args(argv: list[str]|None = None) -> argparse.Namespace:
             "If provided, watersheds can be filtered by selected countries."
         ),
     )
+    scenario_group = parser.add_argument_group("future potential scenarios")
+
+    scenario_group.add_argument(
+        "--climate-windows",
+        nargs="*",
+        default=None,
+        help=(
+            "Future climate windows to process, for example FP2030 FP2050. "
+            "If omitted, all discovered windows are processed."
+        ),
+    )
+
+    scenario_group.add_argument(
+        "--ssps",
+        nargs="*",
+        default=None,
+        help=(
+            "SSPs to process, for example SSP126 SSP370 SSP585. "
+            "If omitted, all discovered SSPs are processed."
+        ),
+    )
+
+    scenario_group.add_argument(
+        "--climate-products",
+        nargs="*",
+        default=None,
+        help=(
+            "Climate products to process, for example ENSEMBLE. "
+            "If omitted, all discovered products are processed."
+        ),
+    )
+
+    scenario_group.add_argument(
+        "--managements",
+        nargs="*",
+        default=None,
+        help=(
+            "Management classes to process, for example HILM HRLM. "
+            "If omitted, all available supported managements are processed."
+        ),
+    )
 
     crop_group = parser.add_argument_group("country/crop selection")
     crop_group.add_argument(
@@ -885,7 +1384,7 @@ def parse_args(argv: list[str]|None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str]|None = None) -> None:
+def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -897,7 +1396,14 @@ def main(argv: list[str]|None = None) -> None:
     logger.info("Zonal boundary mode: %s", zone_cfg.mode)
     logger.info("Boundary layer loaded: %s", zone_cfg.path)
 
-    list_countries = build_crop_selection(args.countries, args.crops, args.crop_map)
+    list_countries = normalise_crop_selection(
+        build_crop_selection(
+            args.countries,
+            args.crops,
+            args.crop_map,
+        )
+    )
+
     unique_crop_types = sorted(
         {crop for crops in list_countries.values() for crop in crops}
     )
@@ -934,22 +1440,46 @@ def main(argv: list[str]|None = None) -> None:
     merged_actual = build_actual_table(df_actual_pivot)
 
     # Execute potential values processing
-    results_pot = compute_potential_values(
-        paths,
-        unique_crop_types,
-        list_countries,
-        country_boundaries,
-        zone_cfg,
-        har_layers,
-        config.CONVERSION_FACTORS,
+    # Execute future potential values processing
+    results_pot, potential_value_columns, scenarios = compute_potential_values(
+        paths=paths,
+        unique_crop_types=unique_crop_types,
+        list_countries=list_countries,
+        country_boundaries=country_boundaries,
+        zone_cfg=zone_cfg,
+        har_layers=har_layers,
+        conversion_factors=config.CONVERSION_FACTORS,
+        climate_windows=normalise_filter(args.climate_windows),
+        ssps=normalise_filter(args.ssps),
+        climate_products=normalise_filter(args.climate_products),
+        managements=normalise_filter(args.managements),
     )
+
     df_potential_pivot = results_to_dataframe(
-        results_pot, zone_cfg.level, POTENTIAL_VALUE_COLUMNS
+        results_pot,
+        zone_cfg.level,
+        potential_value_columns,
     )
 
     # Merge final table and write output
-    merged_final = build_final_table(merged_actual, df_potential_pivot)
-    output_name = f"Results_EBRD_rev9_{zone_cfg.mode}_level{zone_cfg.level}.csv"
+    merged_final = build_final_table(
+        merged_actual,
+        df_potential_pivot,
+        scenarios,
+    )
+
+    window_tag = "-".join(
+        sorted({scenario.window for scenario in scenarios})
+    )
+
+    ssp_tag = "-".join(
+        sorted({scenario.ssp for scenario in scenarios})
+    )
+
+    output_name = (
+        f"Results_EBRD_future_{window_tag}_{ssp_tag}_"
+        f"{zone_cfg.mode}_level{zone_cfg.level}.csv"
+    )
     merged_final.to_csv(output_name, index=True, encoding="utf-8")
     logger.info("Successfully wrote output to %s", output_name)
 

@@ -155,7 +155,7 @@ BOUNDARY_PRESETS: dict[str, BoundaryConfig] = {
         code_field="GAUL2_CODE",
     ),
 }
-DEFAULT_BOUNDARY_PRESET = "bnda_l1"
+DEFAULT_BOUNDARY_PRESET = "gaul_l2"
 
 
 class Paths:
