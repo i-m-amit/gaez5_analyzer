@@ -13,8 +13,7 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 # Run-time flags (previously hardcoded booleans in the middle of the script)
 # ---------------------------------------------------------------------------
-COUNTRIES_SUBSET: list[str] = []  # e.g. ["Tunisia", "Albania"]; [] = all countries
-
+COUNTRIES_SUBSET: list[str] = ["Kyrgyzstan"]  # e.g. ["Tunisia", "Albania"]; [] = all countries
 # Note: there used to be an ALL_TOUCHED_FLAG here controlling rasterstats'
 # all_touched behaviour. Zonal sums now use exactextract, which weights
 # each pixel by its fractional coverage rather than making a binary
@@ -43,7 +42,12 @@ CONVERSION_FACTORS: dict[str, float] = {
     "olp": 0.25,
     "ban": 0.25,
     "tob": 0.75,
+    "spo": 0.30,
+    "wpo": 0.25,
+    "alf": 1.00,
+    "phb":0.90
 }
+
 
 # ---------------------------------------------------------------------------
 # Top-3 priority crops per country (FAOSTAT-derived). This is the *default*
@@ -51,10 +55,7 @@ CONVERSION_FACTORS: dict[str, float] = {
 # see resolve_crop_selection() in ebrd_yield_analysis.py.
 # ---------------------------------------------------------------------------
 LIST_COUNTRIES: dict[str, list[str]] = {
-    "Republic of Moldova": ["whe", "mze", "brl", "srg", "mlt", "soy", "sfl", "rsd"],
-    "Romania": ["whe", "mze", "brl", "srg", "mlt", "soy", "sfl", "rsd"],
-    "Serbia": ["whe", "mze", "brl", "srg", "mlt", "soy", "sfl", "rsd"],
-    "Ukraine": ["whe", "mze", "brl", "srg", "mlt", "soy", "sfl", "rsd"],
+    "Kyrgyzstan": ["alf","whe", "mze", "brl", "sub", "wpo", "cot", "rcw", "phb"],
 }
 
 CROP_CODE_MAPPING: dict[str, str] = {

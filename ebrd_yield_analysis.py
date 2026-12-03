@@ -1477,7 +1477,7 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     output_name = (
-        f"Results_EBRD_future_{window_tag}_{ssp_tag}_"
+        f"Results_Kry_future_{window_tag}_{ssp_tag}_"
         f"{zone_cfg.mode}_level{zone_cfg.level}.csv"
     )
     merged_final.to_csv(output_name, index=True, encoding="utf-8")
