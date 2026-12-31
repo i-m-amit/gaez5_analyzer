@@ -1,134 +1,287 @@
-# EBRD Yield Analysis — Refactor Notes
-
-Original single script split into:
-
-- `config.py` — flags, conversion factors, country/crop lookup, cross-platform paths
-- `raster_ops.py` — pure raster algebra (easy to unit test)
-- `zonal_stats_utils.py` — zonal-stats + dataframe reshaping helpers
-- `ebrd_yield_analysis.py` — orchestration + CLI entry point (`python ebrd_yield_analysis.py --help`)
-
-## Bugs fixed
-
-1. **Crash-on-run syntax errors.** Two lines of Italian text
-   (`DEVO SALVARE L'AREA POTENZIALE...`, `QUESTO YIELD VA RICALCOLATO...`)
-   were left in as bare executable statements, not comments. Python would
-   raise `NameError` the instant either line executed. Converted to `TODO`
-   comments — see point 4 below, since they flag real unresolved logic,
-   not just syntax noise.
-2. **Global-state bug in `eval_stat`.** It read a module-level `vector`
-   variable instead of receiving it as an argument, so its output secretly
-   depended on whatever the enclosing loop last assigned to that name.
-   Replaced by `stats_to_value(stats, vector, level1_flag)`, which takes
-   `vector` explicitly.
-3. **Fragile filename reconstruction.** `har_layers` was originally keyed
-   by a rebuilt string (`f'{key}_{crop_type}_2010_har.tif'`) that silently
-   breaks if the file naming convention ever changes. Now keyed by
-   `(water_key, crop_type)` directly.
-4. **Redundant per-country raster math.** In the potential-values loop,
-   `output_raster`, `output_raster_sx2`, `pot_prod`, and `pot_prod_sx2`
-   were recomputed inside the per-country loop even though none of them
-   depend on the country — only on the crop type. Moved outside the loop.
-5. **Windows-only paths.** `cwd + r"\Input_data\Irrigated"` replaced with
-   `pathlib.Path`, so it runs unmodified on Linux/macOS/Windows.
-
-## Left as TODOs (not silently resolved)
-
-Two logic gaps flagged by the original author's own inline notes are
-**preserved as TODOs**, not fixed, because the correct fix is a domain
-decision, not a code-cleanliness one:
-
-- The potential area associated with the sx2-adjusted production is
-  computed but never saved (`compute_potential_values` docstring).
-- The sx2-adjusted potential yield is divided by *actual* harvested area;
-  the original comment says it should be divided by *potential* area
-  instead (`sum(yx * sx * area) / sum(area)`). See `build_final_table`.
-
-## Zonal statistics: exactextract instead of rasterstats
-
-`zonal_stats_utils.compute_zonal_sum` now uses `exactextract` instead of
-`rasterstats.zonal_stats`. Practical implications:
-
-- **No more `all_touched` flag.** rasterstats made a binary in/out decision
-  per pixel (centroid test, or "touched at all"). exactextract instead
-  weights each pixel by the *fraction* of it covered by the polygon, so
-  there's no equivalent knob — it's neither of the old two behaviors, and
-  is generally more accurate for small/irregular ADM1 polygons relative to
-  GAEZ's ~5 arcmin grid. `config.ALL_TOUCHED_FLAG` and `--all-touched` were
-  removed.
-- `NumPyRasterSource` needs `(xmin, ymin, xmax, ymax)` bounds rather than an
-  affine transform directly — `compute_zonal_sum` converts your existing
-  `transform` via `rasterio.transform.array_bounds()`.
-- The result comes back as a pandas DataFrame with `ADM1NM`/`ADM1CD`
-  already attached via `include_cols`, so `stats_to_value` no longer needs
-  the `vector` argument to re-align rows by position.
-- Verified against synthetic rasters/polygons (full coverage, multi-province
-  split, and fractional/partial pixel coverage) — see git history / ask if
-  you want the test script.
-- Add `exactextract` to your environment (`pip install exactextract`);
-  `rasterstats` is no longer a dependency.
-
-## Flexible boundary source & crop selection
-
-Two more hardcoded assumptions were pulled out into configuration:
-
-**Boundary source.** The country/name/code field names (previously hardcoded
-as `ROMNAM`/`ADM1NM`/`ADM1CD`, matching only the specific BNDA shapefiles)
-are now parameters, via `config.BoundaryConfig`:
-
-```bash
-# Built-in presets: bnda_l0, bnda_l1 (default), gaul_l1, gaul_l2
-python ebrd_yield_analysis.py --boundary-preset gaul_l2
-
-# Or fully custom (any polygon layer, any field names):
-python ebrd_yield_analysis.py \
-  --boundary-path /path/to/my_boundaries.shp \
-  --admin-level 1 --country-field ADM0_NAME \
-  --name-field ADM1_NAME --code-field ADM1_CODE
-```
-
-`admin_level` (0/1/2) controls whether results get a sub-national
-breakdown at all. Output columns for the sub-national unit are now
-generic (`Region`/`RegionCode`) rather than assuming ADM1 specifically,
-since GAUL level 2 represents districts, not provinces. GAUL preset paths
-are placeholders — point them at your actual GAUL download, or just use
-`--boundary-path` directly.
-
-**Crop selection.** No longer welded to `config.LIST_COUNTRIES`'s curated
-top-3-per-country list:
-
-```bash
-# Default: use config.LIST_COUNTRIES, optionally filtered
-python ebrd_yield_analysis.py --countries Tunisia Albania
-
-# Explicit crops applied to every named country
-python ebrd_yield_analysis.py --countries Tunisia Albania --crops whe olv cot
-
-# Fully custom per-country crop map (countries don't need to be in LIST_COUNTRIES)
-python ebrd_yield_analysis.py --crop-map my_crops.json
-# my_crops.json: {"Tunisia": ["whe", "olv"], "SomeOtherCountry": ["mze"]}
-```
-
-Precedence: `--crop-map` > `--crops` (+ `--countries`) > default
-`config.LIST_COUNTRIES` (+ `--countries` filter).
-
-Validated end-to-end against synthetic rasters + a GAUL-L1-style boundary
-(two provinces, hand-computed expected sums) and against an admin_level-0
-boundary and a `--crop-map` override — all matched expected values exactly.
-
-## Other changes
-
-- `print(...)` / `beeprint.pp(...)` → `logging` (`-v` for debug output),
-  so log verbosity is controllable and messages are timestamped.
-- Added `argparse` CLI: `--base-dir`, `--level0`, `--all-touched`,
-  `--countries`, `-v`.
-- Type hints and docstrings throughout.
-- All four modules pass `python -m py_compile`.
-
-## Not yet done
-
-- No automated tests included — `raster_ops.py` and `zonal_stats_utils.py`
-  are pure functions and would be the easiest place to start.
-- Behavior is otherwise intended to match the original script exactly
-  (same math, same output columns, same CSV naming) so it's a drop-in
-  replacement once your `Input_data/` folder is in place.
 # gaez5_analyzer
+
+A Python workflow for computing **actual (RES06) and future potential (RES05) crop production/yield zonal statistics** from GAEZ v5 data, over administrative or watershed boundaries.
+
+---
+
+## Overview
+
+The script (`ebrd_yield_analysis.py`) does three things:
+
+1. **Actual values** — zonal sums of 2020 harvested area and production from RES06 rasters (rainfed + irrigated).
+2. **Future potential values** — zonal sums of potential production from RES05 YXX rasters, optionally adjusted by suitability (`RES05-SX*`), under multiple climate/SSP/management scenarios.
+3. **Final table** — merges everything into one CSV with actual yields, potential production, and potential yields per zone × crop × scenario.
+
+---
+
+## Installation
+
+```bash
+git clone https://github.com/i-m-amit/gaez5_analyzer.git
+cd gaez5_analyzer
+pip install -r requirements.txt
+```
+
+Required packages: `geopandas`, `rasterio`, `numpy`, `pandas`.
+
+You also need the local modules `config.py`, `raster_ops.py`, and `zonal_stats_utils.py`, plus a `config.Paths` layout pointing at your GAEZ data (see **Data layout** below).
+
+---
+
+## Help
+
+```bash
+python ebrd_yield_analysis.py --help
+```
+
+Full option reference (from `parse_args`):
+
+### Boundary layer
+| Flag | Description |
+|---|---|
+| `--boundary-preset` | Built-in boundary preset (choices from `config.BOUNDARY_PRESETS`, default `config.DEFAULT_BOUNDARY_PRESET`) |
+| `--boundary-path` | Custom boundary vector file (`.shp`, `.gpkg`, …) |
+| `--admin-level` | `0`, `1`, or `2` — admin level of a custom layer |
+| `--country-field` | Field used to filter by country |
+| `--name-field` | Sub-national unit name field |
+| `--code-field` | Sub-national unit code field |
+
+### Zonal boundary mode
+| Flag | Default | Description |
+|---|---|---|
+| `--zone-mode` | `admin` | `admin` or `watershed` |
+| `--watershed-path` | — | Watershed vector (e.g. HydroBASINS level 10) |
+| `--watershed-level` | `10` | Level label used in output filename |
+| `--watershed-id-field` | `HYBAS_ID` | Unique watershed ID field |
+| `--watershed-name-field` | — | Optional watershed name field |
+| `--watershed-country-field` | — | Optional country field to filter watersheds by country |
+
+### Future potential scenarios
+| Flag | Default | Description |
+|---|---|---|
+| `--climate-windows` | all discovered | e.g. `FP2030 FP2050` |
+| `--ssps` | all discovered | e.g. `SSP126 SSP370 SSP585` |
+| `--climate-products` | all discovered | e.g. `ENSEMBLE` |
+| `--managements` | all discovered | e.g. `HILM HRLM` (input level codes) |
+
+### Country/crop selection
+| Flag | Description |
+|---|---|
+| `--countries` | Subset of countries (defaults to `config.COUNTRIES_SUBSET`) |
+| `--crops` | Explicit crop codes to run for selected countries |
+| `--crop-map` | JSON file of `{country: [crops]}` |
+
+### Misc
+| Flag | Description |
+|---|---|
+| `--base-dir` | Directory containing `Input_data/` (default: working directory) |
+| `-v`, `--verbose` | Debug logging |
+
+---
+
+## Running examples
+
+### 1. Default run
+Uses the default boundary preset and all countries/crops in `config.LIST_COUNTRIES`:
+
+```bash
+python ebrd_yield_analysis.py
+```
+
+### 2. Restrict to specific countries and crops
+
+```bash
+python ebrd_yield_analysis.py \
+  --countries Tunisia Egypt \
+  --crops whe brl
+```
+
+### 3. Custom crop map per country
+
+Create `crop_map.json`:
+
+```json
+{
+  "Tunisia": ["whe", "olv"],
+  "Egypt": ["mze", "cot"]
+}
+```
+
+```bash
+python ebrd_yield_analysis.py --crop-map crop_map.json
+```
+
+### 4. Custom boundary layer (admin level 1)
+
+```bash
+python ebrd_yield_analysis.py \
+  --boundary-path data/boundaries/admin1.gpkg \
+  --admin-level 1 \
+  --country-field ADM0_NAME \
+  --name-field ADM1_NAME \
+  --code-field ADM1_CODE
+```
+
+### 5. Watershed mode (HydroBASINS level 10)
+
+```bash
+python ebrd_yield_analysis.py \
+  --zone-mode watershed \
+  --watershed-path data/HydroBASINS/hybas_l10.gpkg \
+  --watershed-level 10 \
+  --watershed-id-field HYBAS_ID \
+  --watershed-country-field COUNTRY
+```
+
+If `--watershed-country-field` is omitted, the full watershed layer is processed once (all watersheds, not filtered by country).
+
+### 6. Filter future scenarios
+
+Process only the 2050 window under SSP126 and SSP585, for high- and low-input irrigated management:
+
+```bash
+python ebrd_yield_analysis.py \
+  --climate-windows FP2050 \
+  --ssps SSP126 SSP585 \
+  --managements HILM LILM
+```
+
+### 7. Different base directory + verbose
+
+```bash
+python ebrd_yield_analysis.py \
+  --base-dir /mnt/data/gaez \
+  -v
+```
+
+---
+
+## Data layout
+
+The script expects `config.Paths(base_dir)` to expose (at minimum):
+
+- `paths.harvested_folder(is_irrigated)` and `paths.production_folder(is_irrigated)` — folders of RES06 rasters
+- `paths.yxx_root` — root of RES05 YXX rasters
+- `paths.suitability_root` — root of RES05 SX* rasters (optional)
+- `paths.area_pixel` — pixel-area raster (ha)
+- `paths.resolve_boundary_path(...)` — resolves preset/custom boundary paths
+
+`config` must also define:
+
+- `BOUNDARY_PRESETS`, `DEFAULT_BOUNDARY_PRESET`
+- `LIST_COUNTRIES`, `COUNTRIES_SUBSET`
+- `CROPS_TO_IGNORE`, `CROP_CODE_MAPPING`
+- `CONVERSION_FACTORS`
+- `SUITABILITY_DATASET` (e.g. `"SX1"` or similar)
+
+### Expected RES06 filename format
+
+```
+GAEZ-V5.RES06-HAR.BRL.WSI.tif    # harvested area, irrigated
+GAEZ-V5.RES06-PRD.BRL.WSR.tif    # production, rainfed
+```
+
+Parsed as `dataset = RES06-HAR / RES06-PRD`, `crop = brl`, `water = WSI (irrigated) / WSR (rainfed)`.
+
+### Expected RES05 filename format
+
+```
+GAEZ-V5.RES05-YXX.HP0120.AGERA5.HIST.BRL.HILM.tif
+```
+
+- `dataset` = `RES05-YXX` or `RES05-SX*`
+- `crop` = second-to-last part (`BRL`)
+- `management` = last part (`HILM`, `LILM`, `HRLM`, `LRLM`)
+
+### Future scenario folder names
+
+RES05 rasters must sit inside a folder whose name matches:
+
+```
+<WINDOW>_<CLIMATE_PRODUCT>_<SSP>_<MANAGEMENT>
+```
+
+e.g. `FP2140_ENSEMBLE_SSP126_HILM`. Example path:
+
+```
+yxx_root/FP2140_ENSEMBLE_SSP126_HILM/GAEZ-V5.RES05-YXX.HP0120.AGERA5.FP2140.BRL.HILM.tif
+```
+
+The folder's `MANAGEMENT` must match the filename's management code.
+
+---
+
+## Management codes
+
+| Code | Water regime |
+|---|---|
+| `HILM` | irrigated |
+| `LILM` | irrigated |
+| `HRLM` | rainfed |
+| `LRLM` | rainfed |
+
+Each management level is computed and reported **separately** — there is no per-pixel "best of" max. Output columns carry the raw management code and the full scenario tag, e.g.:
+
+```
+Potential_Production_rainfed_FP2140_ENSEMBLE_SSP126_HRLM (t)
+Potential_Production_rainfed_FP2140_ENSEMBLE_SSP126_HRLM_SX1 (t)
+```
+
+The `_SX1` (or whatever `config.SUITABILITY_DATASET` is) column only appears when a matching suitability raster exists; otherwise only the YXX-based column is produced.
+
+---
+
+## Output
+
+A CSV named:
+
+```
+Results_Kry_future_<windows>_<ssps>_<zone_mode>_level<level>.csv
+```
+
+written to the current working directory. Index = zone (name/code). Columns include:
+
+- `Actual_Area_Harvested_2020_rainfed (ha)`, `..._irrigated (ha)`
+- `Actual_Production_2020_rainfed (t)`, `..._irrigated (t)`
+- `Actual_Yield_2020_rainfed (t/ha)`, `..._irrigated (t/ha)`
+- Per scenario × management:
+  - `Potential_Production_<water>_<scenario_tag> (t)`
+  - `Potential_Production_<water>_<scenario_tag>_<SUITABILITY> (t)` (optional)
+  - `Potential_Yield_<water>_<scenario_tag> (t/ha)`
+  - `Potential_Yield_<water>_<scenario_tag>_<SUITABILITY> (t/ha)` (optional)
+
+Potential yield is `potential production / actual harvested area` (0 replaced by NaN).
+
+---
+
+## Key behaviours / caveats
+
+- **YXX is mandatory** for a crop-scenario combination; missing YXX is skipped with a debug log. **Suitability is optional** — if missing, only YXX-based metrics are computed.
+- **Harvested-area mask**: future yield is masked to `har_mask > 0` (current harvested footprint) before multiplying by harvested area. If no baseline harvested-area raster exists for a crop/water, that scenario is skipped with a warning.
+- **Grid alignment** is validated: YXX vs suitability must match shape, CRS, and transform; harvested-area and pixel-area rasters must match the YXX shape. Mismatches raise `ValueError`.
+- **Duplicate RES05 rasters** for the same `(scenario, crop)` raise `ValueError`.
+- **Scenario folder vs filename management mismatch** raises `ValueError`.
+- `--crop-map` takes precedence over `--crops`; `--crops` requires `--countries`.
+- `config.CROPS_TO_IGNORE` crops are dropped from the RES05 lookup.
+- Crop codes are normalised via `config.CROP_CODE_MAPPING` (lower-case input).
+- Conversion factor scaling: `scale_factor = 0.001 / conversion_factors[crop]`; missing conversion factor → scenario skipped with a warning.
+- The `--base-dir` default is the current working directory, which must contain `Input_data/` (or whatever `config.Paths` expects).
+
+---
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| `Boundary name/code/country field '...' not found in boundary layer` | Field name doesn't match the vector's columns — check with `gpd.read_file(path).columns` |
+| `Unexpected future scenario folder name` | RES05 folder doesn't match `WINDOW_PRODUCT_SSP_MANAGEMENT` |
+| `Management mismatch between folder and filename` | Folder management code ≠ filename management code |
+| `No future potential scenarios matched the requested filters` | Filters (`--climate-windows`, `--ssps`, etc.) exclude everything discovered |
+| `Baseline harvested area and future yield raster shapes differ` | RES06 and RES05 rasters are on different grids — resample/align first |
+| `No actual raster files found for irrigated` | `paths.harvested_folder(True)` / `production_folder(True)` are empty or missing |
+
+Run with `-v` to see per-file debug messages (which rasters are skipped and why).
+
+---
+
+*Note: the repository page could not be fetched directly; this README is derived from the `ebrd_yield_analysis.py` source you provided. Verify flags and paths against `config.py` in the repo.*
